@@ -111,3 +111,47 @@ exports.getServers = async (req, res) => {
     res.status(200).json({ success: true, count: dummy.length, data: dummy });
   }
 };
+
+// Background refresh timer to keep cache hot
+setInterval(async () => {
+  try {
+    console.log("Background Refresh: Fetching fresh servers from VPNGate...");
+    const response = await axios.get('http://www.vpngate.net/api/iphone/', { timeout: 15000 });
+    let csvData = response.data;
+    
+    // Cache the raw CSV
+    cachedCsv = csvData;
+    lastCsvFetch = Date.now();
+
+    // Cache the parsed JSON
+    csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
+    const records = parse(csvData, { columns: true, skip_empty_lines: true });
+
+    const parsedServers = records
+      .filter(record => record.OpenVPN_ConfigData_Base64) 
+      .map(record => ({
+        id: record.IP,
+        country: record.CountryLong,
+        city: record.CountryLong,
+        countryCode: record.CountryShort,
+        flagEmoji: String.fromCodePoint(...(record.CountryShort.toUpperCase().split('').map(char => 127397 + char.charCodeAt()))),
+        ipAddress: record.IP,
+        load: Math.min(100, Math.floor((parseInt(record.NumVpnSessions) || 0) * 1.5)), 
+        pingMs: parseInt(record.Ping) || 0,
+        speed: parseInt(record.Speed) || 0,
+        isPremium: false,
+        openVpnConfigBase64: record.OpenVPN_ConfigData_Base64
+      }))
+      .filter(s => s.pingMs > 0 && s.speed > 0)
+      .sort((a, b) => a.pingMs - b.pingMs)
+      .slice(0, 80);
+
+    if (parsedServers.length > 0) {
+      cachedServers = parsedServers;
+      lastFetch = Date.now();
+      console.log(`Background Refresh: Success! Cached ${cachedServers.length} servers.`);
+    }
+  } catch (err) {
+    console.error("Background Refresh Failed:", err.message);
+  }
+}, 5 * 60 * 1000); // Every 5 minutes
