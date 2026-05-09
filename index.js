@@ -22,6 +22,10 @@ app.use(morgan('dev'));
 // Routes
 app.use('/api/v1/servers', serverRoutes);
 
+app.get('/', (req, res) => {
+  res.send('<h1>Antigravity VPN API is Live 🚀</h1><p>Use <b>/api/v1/servers</b> to get the server list.</p>');
+});
+
 // Health check
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'success', message: 'API is running' });
