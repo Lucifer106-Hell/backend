@@ -1,0 +1,14 @@
+name: Keep-Alive
+on:
+  schedule:
+    - cron: "*/10 * * * *" # Runs every 10 minutes
+  workflow_dispatch: # Allows manual triggering
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render Backend
+        run: |
+          curl -sS https://antigravity-vpn-api.onrender.com/health
+          echo "Ping successful!"
