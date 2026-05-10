@@ -90,6 +90,10 @@ const processServers = (records) => {
       };
     })
     .filter(s => {
+      // ── BLOCK LIST ──
+      const blocked = ['Russian Federation', 'Viet Nam'];
+      if (blocked.includes(s.country)) return false;
+
       if (s.protocol !== 'tcp') return false;
       if (s.pingMs <= 0 || s.speed <= 0) return false;
       if (s.isPublicVpn) return true;
