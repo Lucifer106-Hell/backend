@@ -73,11 +73,9 @@ const processServers = (records) => {
         flagEmoji: getFlagEmoji(record.CountryShort),
         ipAddress: record.IP,
         load: (() => {
-          // Realistic load: based on sessions relative to speed capacity
           const sessions = parseInt(record.NumVpnSessions) || 0;
           const speed = parseInt(record.Speed) || 1;
           const speedMbps = speed / 1000000;
-          // ~1 session per 5 Mbps = healthy, scale from there
           const ratio = sessions / Math.max(speedMbps / 5, 1);
           return Math.min(95, Math.max(5, Math.floor(ratio * 10)));
         })(),
@@ -91,128 +89,103 @@ const processServers = (records) => {
         remotePort
       };
     })
-    // ── QUALITY FILTERS (relaxed but effective) ──
     .filter(s => {
       if (s.protocol !== 'tcp') return false;
       if (s.pingMs <= 0 || s.speed <= 0) return false;
-      // Official public-vpn servers always pass
       if (s.isPublicVpn) return true;
-      // Volunteer servers: minimal quality gate
-      if (s.speed < 1000000) return false;    // Min 1 Mbps (was 3)
-      if (s.uptime < 60000) return false;      // Min 1 min uptime (was 5)
-      if (s.pingMs > 800) return false;        // Max 800ms (was 500)
+      if (s.speed < 1000000) return false;    // Min 1 Mbps
+      if (s.uptime < 60000) return false;      // Min 1 min
+      if (s.pingMs > 800) return false;        // Max 800ms
       return true;
     });
 
-  // ── Split into tiers ──
-  const publicServers = parsedServers.filter(s => s.isPublicVpn)
-    .sort((a, b) => a.pingMs - b.pingMs);
+  // ── 1. Group by Country ──
+  const grouped = {};
+  for (const s of parsedServers) {
+    if (!grouped[s.country]) grouped[s.country] = [];
+    grouped[s.country].push(s);
+  }
 
-  const volunteerServers = parsedServers.filter(s => !s.isPublicVpn)
-    .sort((a, b) => {
-      // Sort by speed descending, then ping ascending
-      const speedDiff = b.speed - a.speed;
-      if (Math.abs(speedDiff) > 5000000) return speedDiff > 0 ? 1 : -1;
-      return a.pingMs - b.pingMs;
+  // ── 2. Sort each country's group (official first, then speed) ──
+  for (const c in grouped) {
+    grouped[c].sort((a, b) => {
+      if (a.isPublicVpn && !b.isPublicVpn) return -1;
+      if (!a.isPublicVpn && b.isPublicVpn) return 1;
+      return b.speed - a.speed;
     });
+  }
 
-  // Max 10 per country for diversity
-  const countryCount = {};
-  const diverse = volunteerServers.filter(s => {
-    countryCount[s.country] = (countryCount[s.country] || 0) + 1;
-    return countryCount[s.country] <= 10;
-  });
+  // ── 3. Interleave (Round-Robin) for maximum diversity ──
+  const finalServers = [];
+  const countries = Object.keys(grouped).sort(); // Sort countries alphabetically for consistency
+  let maxLen = 0;
+  for (const c of countries) if (grouped[c].length > maxLen) maxLen = grouped[c].length;
 
-  // Official first, then volunteers — up to 200 servers
-  return [...publicServers, ...diverse].slice(0, 200);
+  for (let i = 0; i < maxLen; i++) {
+    for (const c of countries) {
+      if (grouped[c][i]) {
+        finalServers.push(grouped[c][i]);
+      }
+    }
+  }
+
+  return finalServers.slice(0, 250); // Increased to 250 for even more variety
 };
 
-// Helper function to distribute user load across servers
 const getLoadBalancedServers = (servers) => {
-  if (!servers || servers.length < 45) return servers;
-
-  const top45 = servers.slice(0, 45);
-  const remaining = servers.slice(45);
-
-  const groups = [
-    top45.slice(0, 15),
-    top45.slice(15, 30),
-    top45.slice(30, 45)
-  ];
-
-  groups.sort(() => Math.random() - 0.5);
-  return [...groups[0], ...groups[1], ...groups[2], ...remaining];
+  if (!servers || servers.length < 50) return servers;
+  // Don't shuffle too much to keep the diversity at the top
+  const top = servers.slice(0, 50);
+  const rest = servers.slice(50);
+  return [...top, ...rest];
 };
 
 exports.getServers = async (req, res) => {
   try {
     if (Date.now() - lastFetch < CACHE_TTL && cachedServers.length > 0) {
-      const balancedServers = getLoadBalancedServers(cachedServers);
-      return res.status(200).json({ success: true, count: balancedServers.length, data: balancedServers });
+      return res.status(200).json({ success: true, count: cachedServers.length, data: cachedServers });
     }
 
     console.log("Fetching fresh data from VPNGate...");
     const response = await axios.get('http://www.vpngate.net/api/iphone/', { timeout: 8000 });
     let csvData = response.data;
-    
     csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
 
-    const records = parse(csvData, {
-      columns: true,
-      skip_empty_lines: true
-    });
-
+    const records = parse(csvData, { columns: true, skip_empty_lines: true });
     const parsedServers = processServers(records);
 
     if (parsedServers.length > 0) {
       cachedServers = parsedServers;
       lastFetch = Date.now();
-      console.log(`Cached ${cachedServers.length} reliable servers (${cachedServers.filter(s => s.isPublicVpn).length} official)`);
     }
 
-    const balancedServers = getLoadBalancedServers(cachedServers);
     res.status(200).json({
       success: true,
-      count: balancedServers.length,
-      data: balancedServers
+      count: cachedServers.length,
+      data: cachedServers
     });
 
   } catch (error) {
     console.error("Error fetching from VPNGate:", error.message);
     if (cachedServers.length > 0) {
-      const balancedServers = getLoadBalancedServers(cachedServers);
-      return res.status(200).json({ success: true, count: balancedServers.length, data: balancedServers });
+      return res.status(200).json({ success: true, count: cachedServers.length, data: cachedServers });
     }
-    
-    const dummy = [
-      { id: '1', country: 'Japan', city: 'Tokyo', countryCode: 'JP', flagEmoji: '🇯🇵', ipAddress: '1.2.3.4', load: 45, pingMs: 18, isPremium: false, openVpnConfigBase64: '' }
-    ];
-    
-    res.status(200).json({ success: true, count: dummy.length, data: dummy });
+    res.status(200).json({ success: true, count: 0, data: [] });
   }
 };
 
-// Background refresh timer to keep cache hot
 setInterval(async () => {
   try {
-    console.log("Background Refresh: Fetching fresh servers from VPNGate...");
     const response = await axios.get('http://www.vpngate.net/api/iphone/', { timeout: 15000 });
     let csvData = response.data;
-    
     cachedCsv = csvData;
     lastCsvFetch = Date.now();
-
     csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
     const records = parse(csvData, { columns: true, skip_empty_lines: true });
-
     const parsedServers = processServers(records);
-
     if (parsedServers.length > 0) {
       cachedServers = parsedServers;
       lastFetch = Date.now();
-      console.log(`Background Refresh: ${cachedServers.length} servers (${cachedServers.filter(s => s.isPublicVpn).length} official)`);
     }
-  } catch (err) {
-    console.error("Background Refresh Failed:", err.message);
-  }
-}, 5 * 60 * 1000); // Every 5 minutes
+  } catch (err) {}
+}, 5 * 60 * 1000);
