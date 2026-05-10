@@ -97,10 +97,10 @@ const processServers = (records) => {
       if (s.pingMs <= 0 || s.speed <= 0) return false;
       // Official public-vpn servers always pass
       if (s.isPublicVpn) return true;
-      // Volunteer servers: light quality gate
-      if (s.speed < 3000000) return false;    // Min 3 Mbps (was 10)
-      if (s.uptime < 300000) return false;     // Min 5 min uptime (was 30)
-      if (s.pingMs > 500) return false;        // Max 500ms (was 150)
+      // Volunteer servers: minimal quality gate
+      if (s.speed < 1000000) return false;    // Min 1 Mbps (was 3)
+      if (s.uptime < 60000) return false;      // Min 1 min uptime (was 5)
+      if (s.pingMs > 800) return false;        // Max 800ms (was 500)
       return true;
     });
 
@@ -116,15 +116,15 @@ const processServers = (records) => {
       return a.pingMs - b.pingMs;
     });
 
-  // Max 5 per country for diversity
+  // Max 10 per country for diversity
   const countryCount = {};
   const diverse = volunteerServers.filter(s => {
     countryCount[s.country] = (countryCount[s.country] || 0) + 1;
-    return countryCount[s.country] <= 5;
+    return countryCount[s.country] <= 10;
   });
 
-  // Official first, then volunteers — up to 100 servers
-  return [...publicServers, ...diverse].slice(0, 100);
+  // Official first, then volunteers — up to 200 servers
+  return [...publicServers, ...diverse].slice(0, 200);
 };
 
 // Helper function to distribute user load across servers
