@@ -49,20 +49,45 @@ const getFlagEmoji = (countryCode) => {
 const processServers = (records) => {
   const parsedServers = records
     .filter(record => record.OpenVPN_ConfigData_Base64) 
-    .map(record => ({
-      id: record.IP,
-      country: record.CountryLong,
-      city: record.CountryLong, // VPNGate only provides Country reliably
-      countryCode: record.CountryShort,
-      flagEmoji: getFlagEmoji(record.CountryShort),
-      ipAddress: record.IP,
-      load: Math.min(100, Math.floor((parseInt(record.NumVpnSessions) || 0) * 1.5)), 
-      pingMs: parseInt(record.Ping) || 0,
-      speed: parseInt(record.Speed) || 0,
-      isPremium: false,
-      openVpnConfigBase64: record.OpenVPN_ConfigData_Base64
-    }))
-    .filter(s => s.pingMs > 0 && s.speed > 0);
+    .map(record => {
+      // Decode the OpenVPN config to extract connection details
+      let configText = '';
+      let protocol = 'tcp';
+      let remotePort = 443;
+      
+      try {
+        configText = Buffer.from(record.OpenVPN_ConfigData_Base64, 'base64').toString('utf-8');
+        
+        // Extract protocol (SoftEther requires TCP)
+        const protoMatch = configText.match(/^proto\s+(tcp|udp)/m);
+        if (protoMatch) protocol = protoMatch[1].toLowerCase();
+        
+        // Extract the remote port
+        const remoteMatch = configText.match(/^remote\s+[\d.]+\s+(\d+)/m);
+        if (remoteMatch) remotePort = parseInt(remoteMatch[1]);
+      } catch (e) {
+        // If decode fails, skip this server
+      }
+      
+      return {
+        id: record.IP,
+        country: record.CountryLong,
+        city: record.CountryLong,
+        countryCode: record.CountryShort,
+        flagEmoji: getFlagEmoji(record.CountryShort),
+        ipAddress: record.IP,
+        load: Math.min(100, Math.floor((parseInt(record.NumVpnSessions) || 0) * 1.5)), 
+        pingMs: parseInt(record.Ping) || 0,
+        speed: parseInt(record.Speed) || 0,
+        isPremium: false,
+        openVpnConfigBase64: record.OpenVPN_ConfigData_Base64,
+        protocol: protocol,
+        remotePort: remotePort
+      };
+    })
+    // CRITICAL: Only keep servers that use TCP (SoftEther protocol requirement)
+    // and have a valid ping and speed
+    .filter(s => s.pingMs > 0 && s.speed > 0 && s.protocol === 'tcp');
 
   // 1. Group by country
   const grouped = {};
