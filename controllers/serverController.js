@@ -72,7 +72,15 @@ const processServers = (records) => {
         countryCode: record.CountryShort,
         flagEmoji: getFlagEmoji(record.CountryShort),
         ipAddress: record.IP,
-        load: Math.min(100, Math.floor((parseInt(record.NumVpnSessions) || 0) * 1.5)),
+        load: (() => {
+          // Realistic load: based on sessions relative to speed capacity
+          const sessions = parseInt(record.NumVpnSessions) || 0;
+          const speed = parseInt(record.Speed) || 1;
+          const speedMbps = speed / 1000000;
+          // ~1 session per 5 Mbps = healthy, scale from there
+          const ratio = sessions / Math.max(speedMbps / 5, 1);
+          return Math.min(95, Math.max(5, Math.floor(ratio * 10)));
+        })(),
         pingMs: parseInt(record.Ping) || 0,
         speed: parseInt(record.Speed) || 0,
         uptime: parseInt(record.Uptime) || 0,
@@ -83,16 +91,16 @@ const processServers = (records) => {
         remotePort
       };
     })
-    // ── STRICT RELIABILITY FILTERS ──
+    // ── QUALITY FILTERS (relaxed but effective) ──
     .filter(s => {
       if (s.protocol !== 'tcp') return false;
       if (s.pingMs <= 0 || s.speed <= 0) return false;
-      // Official public-vpn servers always pass (99.9% uptime)
+      // Official public-vpn servers always pass
       if (s.isPublicVpn) return true;
-      // Volunteer servers must meet quality thresholds:
-      if (s.speed < 10000000) return false;   // Min 10 Mbps
-      if (s.uptime < 1800000) return false;    // Min 30 min uptime (in ms)
-      if (s.pingMs > 150) return false;        // Max 150ms latency
+      // Volunteer servers: light quality gate
+      if (s.speed < 3000000) return false;    // Min 3 Mbps (was 10)
+      if (s.uptime < 300000) return false;     // Min 5 min uptime (was 30)
+      if (s.pingMs > 500) return false;        // Max 500ms (was 150)
       return true;
     });
 
@@ -102,22 +110,21 @@ const processServers = (records) => {
 
   const volunteerServers = parsedServers.filter(s => !s.isPublicVpn)
     .sort((a, b) => {
-      const aOk = a.load >= 5 && a.load <= 60;
-      const bOk = b.load >= 5 && b.load <= 60;
-      if (aOk && !bOk) return -1;
-      if (!aOk && bOk) return 1;
+      // Sort by speed descending, then ping ascending
+      const speedDiff = b.speed - a.speed;
+      if (Math.abs(speedDiff) > 5000000) return speedDiff > 0 ? 1 : -1;
       return a.pingMs - b.pingMs;
     });
 
-  // Limit volunteer servers to max 3 per country for diversity
+  // Max 5 per country for diversity
   const countryCount = {};
   const diverse = volunteerServers.filter(s => {
     countryCount[s.country] = (countryCount[s.country] || 0) + 1;
-    return countryCount[s.country] <= 3;
+    return countryCount[s.country] <= 5;
   });
 
-  // Official servers first (most reliable), then quality volunteers
-  return [...publicServers, ...diverse].slice(0, 60);
+  // Official first, then volunteers — up to 100 servers
+  return [...publicServers, ...diverse].slice(0, 100);
 };
 
 // Helper function to distribute user load across servers
