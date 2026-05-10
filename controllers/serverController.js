@@ -3,11 +3,11 @@ const { parse } = require('csv-parse/sync');
 
 let cachedServers = [];
 let lastFetch = 0;
-const CACHE_TTL = 15 * 60 * 1000; // 15 minutes
+const CACHE_TTL = 3 * 60 * 1000; // 3 minutes
 
 let cachedCsv = '';
 let lastCsvFetch = 0;
-const CSV_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const CSV_CACHE_TTL = 3 * 60 * 1000; // 3 minutes
 
 exports.getRawServers = async (req, res) => {
   try {
@@ -109,10 +109,33 @@ const processServers = (records) => {
   return finalSortedServers.slice(0, 80);
 };
 
+// Helper function to distribute user load across the top 45 servers 
+// without destroying the "country interleaving" sort logic.
+const getLoadBalancedServers = (servers) => {
+  if (!servers || servers.length < 45) return servers;
+
+  const top45 = servers.slice(0, 45);
+  const remaining = servers.slice(45);
+
+  // Split top 45 into 3 pools of 15
+  const groups = [
+    top45.slice(0, 15),
+    top45.slice(15, 30),
+    top45.slice(30, 45)
+  ];
+
+  // Randomly shuffle the 3 pools
+  groups.sort(() => Math.random() - 0.5);
+
+  // Re-assemble array with a randomly selected top pool
+  return [...groups[0], ...groups[1], ...groups[2], ...remaining];
+};
+
 exports.getServers = async (req, res) => {
   try {
     if (Date.now() - lastFetch < CACHE_TTL && cachedServers.length > 0) {
-      return res.status(200).json({ success: true, count: cachedServers.length, data: cachedServers });
+      const balancedServers = getLoadBalancedServers(cachedServers);
+      return res.status(200).json({ success: true, count: balancedServers.length, data: balancedServers });
     }
 
     console.log("Fetching fresh data from VPNGate...");
@@ -134,16 +157,18 @@ exports.getServers = async (req, res) => {
       lastFetch = Date.now();
     }
 
+    const balancedServers = getLoadBalancedServers(cachedServers);
     res.status(200).json({
       success: true,
-      count: cachedServers.length,
-      data: cachedServers
+      count: balancedServers.length,
+      data: balancedServers
     });
 
   } catch (error) {
     console.error("Error fetching from VPNGate:", error.message);
     if (cachedServers.length > 0) {
-      return res.status(200).json({ success: true, count: cachedServers.length, data: cachedServers });
+      const balancedServers = getLoadBalancedServers(cachedServers);
+      return res.status(200).json({ success: true, count: balancedServers.length, data: balancedServers });
     }
     
     const dummy = [
