@@ -137,17 +137,29 @@ const processServers = (records) => {
 };
 
 const getLoadBalancedServers = (servers) => {
-  if (!servers || servers.length < 50) return servers;
-  // Don't shuffle too much to keep the diversity at the top
-  const top = servers.slice(0, 50);
-  const rest = servers.slice(50);
-  return [...top, ...rest];
+  if (!servers || servers.length < 10) return servers;
+  
+  // Create a copy to avoid mutating the cached array
+  const list = [...servers];
+  
+  // Extract top 10 servers
+  const top10 = list.slice(0, 10);
+  const rest = list.slice(10);
+  
+  // Fisher-Yates shuffle for top 10 to distribute load
+  for (let i = top10.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [top10[i], top10[j]] = [top10[j], top10[i]];
+  }
+  
+  return [...top10, ...rest];
 };
 
 exports.getServers = async (req, res) => {
   try {
     if (Date.now() - lastFetch < CACHE_TTL && cachedServers.length > 0) {
-      return res.status(200).json({ success: true, count: cachedServers.length, data: cachedServers });
+      const balanced = getLoadBalancedServers(cachedServers);
+      return res.status(200).json({ success: true, count: balanced.length, data: balanced });
     }
 
     console.log("Fetching fresh data from VPNGate...");
@@ -163,16 +175,18 @@ exports.getServers = async (req, res) => {
       lastFetch = Date.now();
     }
 
+    const balanced = getLoadBalancedServers(cachedServers);
     res.status(200).json({
       success: true,
-      count: cachedServers.length,
-      data: cachedServers
+      count: balanced.length,
+      data: balanced
     });
 
   } catch (error) {
     console.error("Error fetching from VPNGate:", error.message);
     if (cachedServers.length > 0) {
-      return res.status(200).json({ success: true, count: cachedServers.length, data: cachedServers });
+      const balanced = getLoadBalancedServers(cachedServers);
+      return res.status(200).json({ success: true, count: balanced.length, data: balanced });
     }
     res.status(200).json({ success: true, count: 0, data: [] });
   }
