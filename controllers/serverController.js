@@ -223,8 +223,34 @@ const fetchAndCacheServers = async () => {
 };
 exports.fetchAndCacheServers = fetchAndCacheServers;
 
+// ── Helper: Compare Semantic Versions ──
+// Returns 1 if v1 > v2, -1 if v1 < v2, 0 if v1 == v2
+const compareVersions = (v1, v2) => {
+  const parts1 = (v1 || '0.0.0').split('.').map(Number);
+  const parts2 = (v2 || '0.0.0').split('.').map(Number);
+  for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
+    const n1 = parts1[i] || 0;
+    const n2 = parts2[i] || 0;
+    if (n1 > n2) return 1;
+    if (n1 < n2) return -1;
+  }
+  return 0;
+};
+
 exports.getServers = async (req, res) => {
   try {
+    const clientVersion = req.query.version || '0.0.0';
+    const minRequiredVersion = process.env.MIN_APP_VERSION || '1.0.0';
+    
+    // Check if the client version is lower than the minimum required version
+    if (compareVersions(clientVersion, minRequiredVersion) === -1) {
+      return res.status(200).json({
+        success: false,
+        updateRequired: true,
+        message: "A new version of Arion VPN is available. Please update to the latest version to continue using the service."
+      });
+    }
+
     if (Date.now() - lastFetch < CACHE_TTL && cachedServers.length > 0) {
       const balanced = getLoadBalancedServers(cachedServers);
       return res.status(200).json({ success: true, count: balanced.length, data: balanced });
