@@ -129,7 +129,7 @@ const processServers = (records) => {
     })
     .filter(s => {
       // ── BLOCK LIST ──
-      const blocked = ['Russian Federation', 'Viet Nam'];
+      const blocked = ['Russian Federation', 'Viet Nam', 'Romania'];
       if (blocked.includes(s.country)) return false;
 
       if (s.protocol !== 'tcp') return false;
