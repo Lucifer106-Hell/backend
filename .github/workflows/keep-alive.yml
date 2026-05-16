@@ -8,7 +8,13 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Render Backend
+      - name: Ping Render Backend (warm the cache)
         run: |
-          curl -sS https://antigravity-vpn-api.onrender.com/health
-          echo "Ping successful!"
+          # Ping the actual API endpoint to keep cache warm, not just /health
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" https://antigravity-vpn-api.onrender.com/api/v1/servers)
+          echo "API responded with status: $STATUS"
+          if [ "$STATUS" -ne 200 ]; then
+            echo "⚠️ API returned non-200 status!"
+            exit 1
+          fi
+          echo "✅ Cache is warm and servers are fresh!"

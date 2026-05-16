@@ -3,11 +3,48 @@ const { parse } = require('csv-parse/sync');
 
 let cachedServers = [];
 let lastFetch = 0;
-const CACHE_TTL = 3 * 60 * 1000; // 3 minutes
+const CACHE_TTL = 5 * 60 * 1000; // 5 minutes (increased from 3)
 
 let cachedCsv = '';
 let lastCsvFetch = 0;
-const CSV_CACHE_TTL = 3 * 60 * 1000; // 3 minutes
+const CSV_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+// ── Reliability Scoring Engine ──
+const calculateReliabilityScore = (record) => {
+  const speed = parseInt(record.Speed) || 0;
+  const ping = parseInt(record.Ping) || 999;
+  const uptime = parseInt(record.Uptime) || 0;
+  const sessions = parseInt(record.NumVpnSessions) || 0;
+  const hostName = record['#HostName'] || '';
+  const isPublicVpn = hostName.startsWith('public-vpn');
+
+  // Speed score (0-100): Normalize to 100 Mbps cap
+  const speedMbps = speed / 1_000_000;
+  const speedScore = Math.min(100, (speedMbps / 100) * 100);
+
+  // Ping score (0-100): Lower ping = higher score, cap at 500ms
+  const pingScore = Math.max(0, 100 - (ping / 5));
+
+  // Uptime score (0-100): 1+ hours = full score, ramp up linearly
+  const uptimeHours = uptime / 3_600_000;
+  const uptimeScore = Math.min(100, (uptimeHours / 1) * 100);
+
+  // Session score (0-100): Sweet spot is 1-20 sessions
+  // Too many = overloaded, zero = suspicious
+  let sessionScore;
+  if (sessions === 0) sessionScore = 10;
+  else if (sessions <= 5) sessionScore = 90;
+  else if (sessions <= 20) sessionScore = 100 - (sessions - 5);
+  else if (sessions <= 50) sessionScore = 70 - (sessions - 20);
+  else sessionScore = Math.max(10, 40 - (sessions - 50));
+
+  // Public VPN servers get a reliability bonus
+  const publicBonus = isPublicVpn ? 15 : 0;
+
+  // Weighted average
+  const raw = (speedScore * 0.35) + (pingScore * 0.30) + (uptimeScore * 0.20) + (sessionScore * 0.15) + publicBonus;
+  return Math.min(100, Math.max(0, Math.round(raw)));
+};
 
 exports.getRawServers = async (req, res) => {
   try {
@@ -17,7 +54,7 @@ exports.getRawServers = async (req, res) => {
     }
 
     console.log("Fetching fresh CSV data from VPNGate...");
-    const response = await axios.get('http://www.vpngate.net/api/iphone/', { timeout: 15000 });
+    const response = await axios.get('https://www.vpngate.net/api/iphone/', { timeout: 15000 });
     
     if (response.data && response.data.length > 0) {
       cachedCsv = response.data;
@@ -82,6 +119,7 @@ const processServers = (records) => {
         pingMs: parseInt(record.Ping) || 0,
         speed: parseInt(record.Speed) || 0,
         uptime: parseInt(record.Uptime) || 0,
+        reliability: calculateReliabilityScore(record),
         isPremium: false,
         isPublicVpn,
         openVpnConfigBase64: record.OpenVPN_ConfigData_Base64,
@@ -110,18 +148,20 @@ const processServers = (records) => {
     grouped[s.country].push(s);
   }
 
-  // ── 2. Sort each country's group (official first, then speed) ──
+  // ── 2. Sort each country's group by RELIABILITY SCORE (highest first) ──
   for (const c in grouped) {
     grouped[c].sort((a, b) => {
+      // Public VPN servers always on top
       if (a.isPublicVpn && !b.isPublicVpn) return -1;
       if (!a.isPublicVpn && b.isPublicVpn) return 1;
-      return b.speed - a.speed;
+      // Then by reliability score (descending)
+      return b.reliability - a.reliability;
     });
   }
 
   // ── 3. Interleave (Round-Robin) for maximum diversity ──
   const finalServers = [];
-  const countries = Object.keys(grouped).sort(); // Sort countries alphabetically for consistency
+  const countries = Object.keys(grouped).sort();
   let maxLen = 0;
   for (const c of countries) if (grouped[c].length > maxLen) maxLen = grouped[c].length;
 
@@ -133,7 +173,7 @@ const processServers = (records) => {
     }
   }
 
-  return finalServers.slice(0, 250); // Increased to 250 for even more variety
+  return finalServers.slice(0, 250);
 };
 
 const getLoadBalancedServers = (servers) => {
@@ -142,11 +182,11 @@ const getLoadBalancedServers = (servers) => {
   // Create a copy to avoid mutating the cached array
   const list = [...servers];
   
-  // Extract top 10 servers
+  // Extract top 10 servers by reliability
   const top10 = list.slice(0, 10);
   const rest = list.slice(10);
   
-  // Fisher-Yates shuffle for top 10 to distribute load
+  // Light shuffle for top 10 to distribute load (but keep reliability bias)
   for (let i = top10.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [top10[i], top10[j]] = [top10[j], top10[i]];
@@ -155,6 +195,34 @@ const getLoadBalancedServers = (servers) => {
   return [...top10, ...rest];
 };
 
+// ── Exported: Fetch and cache servers (called on startup + interval) ──
+const fetchAndCacheServers = async () => {
+  try {
+    console.log("[Cache] Fetching fresh data from VPNGate...");
+    const response = await axios.get('https://www.vpngate.net/api/iphone/', { timeout: 15000 });
+    let csvData = response.data;
+    
+    // Also update CSV cache
+    cachedCsv = csvData;
+    lastCsvFetch = Date.now();
+    
+    csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
+    const records = parse(csvData, { columns: true, skip_empty_lines: true });
+    const parsedServers = processServers(records);
+    
+    if (parsedServers.length > 0) {
+      cachedServers = parsedServers;
+      lastFetch = Date.now();
+      console.log(`[Cache] ✅ Cached ${parsedServers.length} servers (top reliability: ${parsedServers[0]?.reliability || 0})`);
+    } else {
+      console.warn("[Cache] ⚠️ No servers parsed, keeping old cache");
+    }
+  } catch (err) {
+    console.error("[Cache] ❌ Fetch failed:", err.message);
+  }
+};
+exports.fetchAndCacheServers = fetchAndCacheServers;
+
 exports.getServers = async (req, res) => {
   try {
     if (Date.now() - lastFetch < CACHE_TTL && cachedServers.length > 0) {
@@ -162,18 +230,8 @@ exports.getServers = async (req, res) => {
       return res.status(200).json({ success: true, count: balanced.length, data: balanced });
     }
 
-    console.log("Fetching fresh data from VPNGate...");
-    const response = await axios.get('http://www.vpngate.net/api/iphone/', { timeout: 8000 });
-    let csvData = response.data;
-    csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
-
-    const records = parse(csvData, { columns: true, skip_empty_lines: true });
-    const parsedServers = processServers(records);
-
-    if (parsedServers.length > 0) {
-      cachedServers = parsedServers;
-      lastFetch = Date.now();
-    }
+    // Cache is stale — fetch fresh
+    await fetchAndCacheServers();
 
     const balanced = getLoadBalancedServers(cachedServers);
     res.status(200).json({
@@ -192,18 +250,5 @@ exports.getServers = async (req, res) => {
   }
 };
 
-setInterval(async () => {
-  try {
-    const response = await axios.get('http://www.vpngate.net/api/iphone/', { timeout: 15000 });
-    let csvData = response.data;
-    cachedCsv = csvData;
-    lastCsvFetch = Date.now();
-    csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
-    const records = parse(csvData, { columns: true, skip_empty_lines: true });
-    const parsedServers = processServers(records);
-    if (parsedServers.length > 0) {
-      cachedServers = parsedServers;
-      lastFetch = Date.now();
-    }
-  } catch (err) {}
-}, 5 * 60 * 1000);
+// ── Background refresh every 3 minutes ──
+setInterval(fetchAndCacheServers, 3 * 60 * 1000);
