@@ -3,11 +3,11 @@ const { parse } = require('csv-parse/sync');
 
 let cachedServers = [];
 let lastFetch = 0;
-const CACHE_TTL = 3 * 60 * 1000; // 3 minutes
+const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 
 let cachedCsv = '';
 let lastCsvFetch = 0;
-const CSV_CACHE_TTL = 3 * 60 * 1000; // 3 minutes
+const CSV_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 
 // ── Scraper Config ──
 const axiosConfig = {
@@ -287,5 +287,5 @@ exports.getServers = async (req, res) => {
   }
 };
 
-// ── Background refresh every 3 minutes ──
-setInterval(fetchAndCacheServers, 3 * 60 * 1000);
+// ── Background refresh every 30 minutes ──
+setInterval(fetchAndCacheServers, 30 * 60 * 1000);
