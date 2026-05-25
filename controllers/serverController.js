@@ -3,11 +3,22 @@ const { parse } = require('csv-parse/sync');
 
 let cachedServers = [];
 let lastFetch = 0;
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes (increased from 3)
+const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 
 let cachedCsv = '';
 let lastCsvFetch = 0;
-const CSV_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const CSV_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+
+// ── Scraper Config ──
+const axiosConfig = {
+  timeout: 15000,
+  headers: {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Connection': 'keep-alive'
+  }
+};
 
 // ── Reliability Scoring Engine ──
 const calculateReliabilityScore = (record) => {
@@ -54,7 +65,7 @@ exports.getRawServers = async (req, res) => {
     }
 
     console.log("Fetching fresh CSV data from VPNGate...");
-    const response = await axios.get('https://www.vpngate.net/api/iphone/', { timeout: 15000 });
+    const response = await axios.get('https://www.vpngate.net/api/iphone/', axiosConfig);
     
     if (response.data && response.data.length > 0) {
       cachedCsv = response.data;
@@ -199,7 +210,7 @@ const getLoadBalancedServers = (servers) => {
 const fetchAndCacheServers = async () => {
   try {
     console.log("[Cache] Fetching fresh data from VPNGate...");
-    const response = await axios.get('https://www.vpngate.net/api/iphone/', { timeout: 15000 });
+    const response = await axios.get('https://www.vpngate.net/api/iphone/', axiosConfig);
     let csvData = response.data;
     
     // Also update CSV cache
@@ -276,5 +287,5 @@ exports.getServers = async (req, res) => {
   }
 };
 
-// ── Background refresh every 3 minutes ──
-setInterval(fetchAndCacheServers, 3 * 60 * 1000);
+// ── Background refresh every 30 minutes ──
+setInterval(fetchAndCacheServers, 30 * 60 * 1000);
