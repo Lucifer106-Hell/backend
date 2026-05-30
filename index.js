@@ -5,41 +5,45 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const dotenv = require('dotenv');
-const connectDB = require('./config/db');
 const serverRoutes = require('./routes/serverRoutes');
 const { fetchAndCacheServers } = require('./controllers/serverController');
 
 dotenv.config();
 
-// Connect to database
-connectDB();
-
 const app = express();
+app.set('trust proxy', 1);
 
-// Rate limiting — 100 requests per 15 minutes per IP
+// Rate limiting - tuned for mobile clients that refresh server lists.
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 100,
+  max: Number(process.env.RATE_LIMIT_MAX || 120),
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: 'Too many requests, please try again later.' },
 });
+
+const requireApiKey = (req, res, next) => {
+  if (!process.env.API_KEY) return next();
+  if (req.get('X-API-Key') === process.env.API_KEY) return next();
+  return res.status(401).json({ success: false, error: 'Unauthorized client.' });
+};
 
 // Middleware
 app.use(compression());
 app.use(helmet());
 app.use(cors({
   origin: '*', // Allow all origins for mobile apps (can't restrict by domain)
-  methods: ['GET'],
-  allowedHeaders: ['Content-Type', 'X-API-Key'],
+  methods: ['GET', 'POST'],
+  allowedHeaders: ['Content-Type', 'X-API-Key', 'X-App-Version', 'X-App-Platform'],
 }));
-app.use(express.json());
+app.use(express.json({ limit: '16kb' }));
 if (process.env.NODE_ENV !== 'production') {
   app.use(morgan('dev'));
 }
 
 // Apply rate limiting to API routes
 app.use('/api/', apiLimiter);
+app.use('/api/', requireApiKey);
 
 // Routes
 app.use('/api/v1/servers', serverRoutes);

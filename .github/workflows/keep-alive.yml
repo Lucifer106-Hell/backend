@@ -1,7 +1,7 @@
 name: Keep-Alive
 on:
   schedule:
-    - cron: "*/3 * * * *" # Runs every 3 minutes
+    - cron: "*/5 * * * *" # Runs every 5 minutes
   workflow_dispatch: # Allows manual triggering
 
 jobs:
@@ -10,11 +10,8 @@ jobs:
     steps:
       - name: Ping Render Backend (warm the cache)
         run: |
-          # Ping the actual API endpoint to keep cache warm, not just /health
-          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" https://antigravity-vpn-api.onrender.com/api/v1/servers)
+          URL="https://antigravity-vpn-api.onrender.com/api/v1/servers?version=999.0.0&mode=best&limit=25"
+          BODY=$(curl -fsS "$URL")
+          STATUS=$(node -e "const body = JSON.parse(process.argv[1]); if (!body.success || body.updateRequired || !body.count || body.count < 1) process.exit(1); console.log('ok')" "$BODY")
           echo "API responded with status: $STATUS"
-          if [ "$STATUS" -ne 200 ]; then
-            echo "⚠️ API returned non-200 status!"
-            exit 1
-          fi
           echo "✅ Cache is warm and servers are fresh!"

@@ -1,47 +1,126 @@
+const fs = require('fs/promises');
+const path = require('path');
 const axios = require('axios');
 const { parse } = require('csv-parse/sync');
 
 let cachedServers = [];
 let lastFetch = 0;
-const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
-
 let cachedCsv = '';
 let lastCsvFetch = 0;
-const CSV_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+let refreshPromise = null;
+let lastRefreshAttempt = 0;
+const serverHealth = new Map();
 
-// ── Scraper Config ──
+const clampNumber = (value, min, max) => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return min;
+  return Math.min(max, Math.max(min, parsed));
+};
+
+const CACHE_TTL = Number(process.env.CACHE_TTL_MS || 30 * 60 * 1000);
+const CSV_CACHE_TTL = Number(process.env.CSV_CACHE_TTL_MS || 30 * 60 * 1000);
+const REFRESH_RETRY_COOLDOWN_MS = Number(
+  process.env.REFRESH_RETRY_COOLDOWN_MS || 5 * 60 * 1000,
+);
+const MAX_SERVER_LIMIT = 250;
+const DEFAULT_SERVER_LIMIT = 250;
+const MIN_CACHE_SERVER_COUNT = Number(process.env.MIN_CACHE_SERVER_COUNT || 25);
+const MIN_SPEED_BPS = Number(process.env.MIN_SPEED_BPS || 2_000_000);
+const MIN_UPTIME_MS = Number(process.env.MIN_UPTIME_MS || 5 * 60 * 1000);
+const MAX_PING_MS = Number(process.env.MAX_PING_MS || 650);
+const PUBLIC_MIN_SPEED_BPS = Number(process.env.PUBLIC_MIN_SPEED_BPS || 500_000);
+const PUBLIC_MAX_PING_MS = Number(process.env.PUBLIC_MAX_PING_MS || 1000);
+const HEALTH_PENALTY_MS = clampNumber(
+  process.env.HEALTH_PENALTY_MS || 45 * 60 * 1000,
+  15 * 60 * 1000,
+  60 * 60 * 1000,
+);
+const SMART_ROUTE_POOL_SIZE = clampNumber(
+  process.env.SMART_ROUTE_POOL_SIZE || 20,
+  10,
+  20,
+);
+const VPNGATE_URL =
+  process.env.VPNGATE_URL || 'https://www.vpngate.net/api/iphone/';
+const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, '..', '.cache');
+const SERVER_CACHE_FILE = path.join(CACHE_DIR, 'servers.json');
+const RAW_CSV_CACHE_FILE = path.join(CACHE_DIR, 'raw.csv');
+
 const axiosConfig = {
-  timeout: 15000,
+  timeout: Number(process.env.VPNGATE_TIMEOUT_MS || 15000),
   headers: {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'User-Agent':
+      process.env.VPNGATE_USER_AGENT ||
+      'ArionVPNBackend/1.0 (+https://kzovalabs.com)',
+    Accept: 'text/csv,text/plain,*/*',
     'Accept-Language': 'en-US,en;q=0.9',
-    'Connection': 'keep-alive'
+    Connection: 'keep-alive',
+  },
+};
+
+const blockedCountries = new Set([
+  'Russian Federation',
+  'Viet Nam',
+  'Romania',
+]);
+
+const pruneExpiredHealth = () => {
+  const now = Date.now();
+  for (const [ipAddress, health] of serverHealth.entries()) {
+    if (health.penaltyUntil <= now) serverHealth.delete(ipAddress);
   }
 };
 
-// ── Reliability Scoring Engine ──
+const getHealthPenalty = (ipAddress) => {
+  pruneExpiredHealth();
+  const health = serverHealth.get(ipAddress);
+  if (!health) return 0;
+  return Math.min(80, health.failures * 25);
+};
+
+const applyHealthPenalty = (server) => {
+  const healthPenalty = getHealthPenalty(server.ipAddress);
+  const healthScore = Math.max(0, (server.reliability || 0) - healthPenalty);
+  return {
+    ...server,
+    healthPenalty,
+    healthScore,
+  };
+};
+
+const recordServerFailure = ({ ipAddress, reason, country, appVersion, platform }) => {
+  if (!ipAddress || typeof ipAddress !== 'string') return null;
+
+  pruneExpiredHealth();
+  const current = serverHealth.get(ipAddress) || { failures: 0 };
+  const failures = Math.min(5, current.failures + 1);
+  const health = {
+    failures,
+    reason: String(reason || 'connect_failed').slice(0, 120),
+    country: country ? String(country).slice(0, 80) : null,
+    appVersion: appVersion ? String(appVersion).slice(0, 40) : null,
+    platform: platform ? String(platform).slice(0, 40) : null,
+    lastFailureAt: new Date().toISOString(),
+    penaltyUntil: Date.now() + HEALTH_PENALTY_MS,
+  };
+  serverHealth.set(ipAddress, health);
+  return health;
+};
+
 const calculateReliabilityScore = (record) => {
-  const speed = parseInt(record.Speed) || 0;
-  const ping = parseInt(record.Ping) || 999;
-  const uptime = parseInt(record.Uptime) || 0;
-  const sessions = parseInt(record.NumVpnSessions) || 0;
+  const speed = parseInt(record.Speed, 10) || 0;
+  const ping = parseInt(record.Ping, 10) || 999;
+  const uptime = parseInt(record.Uptime, 10) || 0;
+  const sessions = parseInt(record.NumVpnSessions, 10) || 0;
   const hostName = record['#HostName'] || '';
   const isPublicVpn = hostName.startsWith('public-vpn');
 
-  // Speed score (0-100): Normalize to 100 Mbps cap
   const speedMbps = speed / 1_000_000;
   const speedScore = Math.min(100, (speedMbps / 100) * 100);
-
-  // Ping score (0-100): Lower ping = higher score, cap at 500ms
-  const pingScore = Math.max(0, 100 - (ping / 5));
-
-  // Uptime score (0-100): 1+ hours = full score, ramp up linearly
+  const pingScore = Math.max(0, 100 - ping / 5);
   const uptimeHours = uptime / 3_600_000;
   const uptimeScore = Math.min(100, (uptimeHours / 1) * 100);
 
-  // Session score (0-100): Sweet spot is 1-20 sessions
-  // Too many = overloaded, zero = suspicious
   let sessionScore;
   if (sessions === 0) sessionScore = 10;
   else if (sessions <= 5) sessionScore = 90;
@@ -49,40 +128,15 @@ const calculateReliabilityScore = (record) => {
   else if (sessions <= 50) sessionScore = 70 - (sessions - 20);
   else sessionScore = Math.max(10, 40 - (sessions - 50));
 
-  // Public VPN servers get a reliability bonus
   const publicBonus = isPublicVpn ? 15 : 0;
+  const raw =
+    speedScore * 0.35 +
+    pingScore * 0.3 +
+    uptimeScore * 0.2 +
+    sessionScore * 0.15 +
+    publicBonus;
 
-  // Weighted average
-  const raw = (speedScore * 0.35) + (pingScore * 0.30) + (uptimeScore * 0.20) + (sessionScore * 0.15) + publicBonus;
   return Math.min(100, Math.max(0, Math.round(raw)));
-};
-
-exports.getRawServers = async (req, res) => {
-  try {
-    if (Date.now() - lastCsvFetch < CSV_CACHE_TTL && cachedCsv.length > 0) {
-      res.setHeader('Content-Type', 'text/plain');
-      return res.send(cachedCsv);
-    }
-
-    console.log("Fetching fresh CSV data from VPNGate...");
-    const response = await axios.get('https://www.vpngate.net/api/iphone/', axiosConfig);
-    
-    if (response.data && response.data.length > 0) {
-      cachedCsv = response.data;
-      lastCsvFetch = Date.now();
-    }
-
-    res.setHeader('Content-Type', 'text/plain');
-    res.send(cachedCsv);
-
-  } catch (error) {
-    console.error("Error fetching CSV from VPNGate:", error.message);
-    if (cachedCsv.length > 0) {
-      res.setHeader('Content-Type', 'text/plain');
-      return res.send(cachedCsv);
-    }
-    res.status(500).send("Error fetching server list");
-  }
 };
 
 const getFlagEmoji = (countryCode) => {
@@ -90,202 +144,423 @@ const getFlagEmoji = (countryCode) => {
   const codePoints = countryCode
     .toUpperCase()
     .split('')
-    .map(char => 127397 + char.charCodeAt());
+    .map((char) => 127397 + char.charCodeAt());
   return String.fromCodePoint(...codePoints);
 };
 
+const clampLimit = (value) => {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_SERVER_LIMIT;
+  return Math.min(MAX_SERVER_LIMIT, parsed);
+};
+
+const sortBestFirst = (servers) => {
+  return [...servers].sort((a, b) => {
+    const aScore = a.healthScore ?? a.reliability ?? 0;
+    const bScore = b.healthScore ?? b.reliability ?? 0;
+    if (bScore !== aScore) return bScore - aScore;
+    if (b.speed !== a.speed) return b.speed - a.speed;
+    if (a.pingMs !== b.pingMs) return a.pingMs - b.pingMs;
+    return (b.uptime || 0) - (a.uptime || 0);
+  });
+};
+
+const shuffleTopPool = (servers, poolSize = SMART_ROUTE_POOL_SIZE) => {
+  if (!servers || servers.length < 2) return servers || [];
+
+  const poolLimit = Math.max(1, Math.min(poolSize, servers.length));
+  const pool = servers.slice(0, poolLimit);
+  const rest = servers.slice(poolLimit);
+
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+
+  return [...pool, ...rest];
+};
+
+const buildDiverseList = (servers) => {
+  const grouped = {};
+  for (const server of sortBestFirst(servers)) {
+    if (!grouped[server.country]) grouped[server.country] = [];
+    grouped[server.country].push(server);
+  }
+
+  const finalServers = [];
+  const countries = Object.keys(grouped).sort();
+  const maxLen = Math.max(...countries.map((country) => grouped[country].length), 0);
+
+  for (let i = 0; i < maxLen; i++) {
+    for (const country of countries) {
+      if (grouped[country][i]) finalServers.push(grouped[country][i]);
+    }
+  }
+
+  return finalServers;
+};
+
+const getLoadBalancedServers = (servers) => {
+  if (!servers || servers.length < 10) return servers || [];
+
+  const list = [...servers];
+  const top10 = list.slice(0, 10);
+  const rest = list.slice(10);
+
+  for (let i = top10.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [top10[i], top10[j]] = [top10[j], top10[i]];
+  }
+
+  return [...top10, ...rest];
+};
+
+const normalizeCountry = (country) => {
+  return String(country || '').trim().toLowerCase();
+};
+
+const countryMatches = (server, country) => {
+  if (!country) return true;
+  const normalized = normalizeCountry(country);
+  return (
+    normalizeCountry(server.country) === normalized ||
+    normalizeCountry(server.countryCode) === normalized
+  );
+};
+
+const selectServersForMode = (servers, query = {}) => {
+  const mode = String(query.mode || 'default').toLowerCase();
+  const country = query.country || query.countryCode;
+  const limit = clampLimit(query.limit);
+  const spread = query.spread !== 'false';
+  let list = country
+    ? servers.filter((server) => countryMatches(server, country))
+    : [...servers];
+
+  list = list.map(applyHealthPenalty);
+
+  if (mode === 'best') {
+    list = sortBestFirst(list);
+    if (spread) list = shuffleTopPool(list);
+  } else if (mode === 'country') {
+    list = sortBestFirst(list).sort((a, b) => {
+      const countryCompare = a.country.localeCompare(b.country);
+      if (countryCompare !== 0) return countryCompare;
+      return b.reliability - a.reliability;
+    });
+  } else {
+    list = getLoadBalancedServers(buildDiverseList(list));
+  }
+
+  return {
+    mode,
+    country: country || null,
+    data: list.slice(0, limit),
+  };
+};
+
+const parseCsvData = (csvData) => {
+  const cleaned = csvData
+    .split('\n')
+    .filter((line) => !line.startsWith('*'))
+    .join('\n');
+  return parse(cleaned, { columns: true, skip_empty_lines: true });
+};
+
 const processServers = (records) => {
-  const parsedServers = records
-    .filter(record => record.OpenVPN_ConfigData_Base64)
-    .map(record => {
+  return records
+    .filter((record) => record.OpenVPN_ConfigData_Base64)
+    .map((record) => {
       let configText = '';
       let protocol = 'tcp';
       let remotePort = 443;
 
       try {
-        configText = Buffer.from(record.OpenVPN_ConfigData_Base64, 'base64').toString('utf-8');
+        configText = Buffer.from(
+          record.OpenVPN_ConfigData_Base64,
+          'base64',
+        ).toString('utf-8');
         const protoMatch = configText.match(/^proto\s+(tcp|udp)/m);
         if (protoMatch) protocol = protoMatch[1].toLowerCase();
         const remoteMatch = configText.match(/^remote\s+[\d.]+\s+(\d+)/m);
-        if (remoteMatch) remotePort = parseInt(remoteMatch[1]);
-      } catch (e) { /* skip */ }
+        if (remoteMatch) remotePort = parseInt(remoteMatch[1], 10);
+      } catch (_) {
+        // Bad VPNGate config rows are discarded by later filters if unusable.
+      }
 
       const hostName = record['#HostName'] || '';
       const isPublicVpn = hostName.startsWith('public-vpn');
+      const sessions = parseInt(record.NumVpnSessions, 10) || 0;
+      const speed = parseInt(record.Speed, 10) || 0;
+      const speedMbps = Math.max(speed / 1_000_000, 1);
 
       return {
         id: record.IP,
+        source: 'vpngate',
         country: record.CountryLong,
         city: record.CountryLong,
         countryCode: record.CountryShort,
         flagEmoji: getFlagEmoji(record.CountryShort),
         ipAddress: record.IP,
-        load: (() => {
-          const sessions = parseInt(record.NumVpnSessions) || 0;
-          const speed = parseInt(record.Speed) || 1;
-          const speedMbps = speed / 1000000;
-          const ratio = sessions / Math.max(speedMbps / 5, 1);
-          return Math.min(95, Math.max(5, Math.floor(ratio * 10)));
-        })(),
-        pingMs: parseInt(record.Ping) || 0,
-        speed: parseInt(record.Speed) || 0,
-        uptime: parseInt(record.Uptime) || 0,
+        load: Math.min(95, Math.max(5, Math.floor((sessions / Math.max(speedMbps / 5, 1)) * 10))),
+        pingMs: parseInt(record.Ping, 10) || 0,
+        speed,
+        uptime: parseInt(record.Uptime, 10) || 0,
         reliability: calculateReliabilityScore(record),
         isPremium: false,
         isPublicVpn,
         openVpnConfigBase64: record.OpenVPN_ConfigData_Base64,
         protocol,
-        remotePort
+        remotePort,
       };
     })
-    .filter(s => {
-      // ── BLOCK LIST ──
-      const blocked = ['Russian Federation', 'Viet Nam', 'Romania'];
-      if (blocked.includes(s.country)) return false;
-
-      if (s.protocol !== 'tcp') return false;
-      if (s.pingMs <= 0 || s.speed <= 0) return false;
-      if (s.isPublicVpn) return true;
-      if (s.speed < 1000000) return false;    // Min 1 Mbps
-      if (s.uptime < 60000) return false;      // Min 1 min
-      if (s.pingMs > 800) return false;        // Max 800ms
+    .filter((server) => {
+      if (blockedCountries.has(server.country)) return false;
+      if (server.protocol !== 'tcp') return false;
+      if (server.pingMs <= 0 || server.speed <= 0) return false;
+      if (server.isPublicVpn) {
+        if (server.speed < PUBLIC_MIN_SPEED_BPS) return false;
+        if (server.pingMs > PUBLIC_MAX_PING_MS) return false;
+        return true;
+      }
+      if (server.speed < MIN_SPEED_BPS) return false;
+      if (server.uptime < MIN_UPTIME_MS) return false;
+      if (server.pingMs > MAX_PING_MS) return false;
       return true;
     });
-
-  // ── 1. Group by Country ──
-  const grouped = {};
-  for (const s of parsedServers) {
-    if (!grouped[s.country]) grouped[s.country] = [];
-    grouped[s.country].push(s);
-  }
-
-  // ── 2. Sort each country's group by RELIABILITY SCORE (highest first) ──
-  for (const c in grouped) {
-    grouped[c].sort((a, b) => {
-      // Public VPN servers always on top
-      if (a.isPublicVpn && !b.isPublicVpn) return -1;
-      if (!a.isPublicVpn && b.isPublicVpn) return 1;
-      // Then by reliability score (descending)
-      return b.reliability - a.reliability;
-    });
-  }
-
-  // ── 3. Interleave (Round-Robin) for maximum diversity ──
-  const finalServers = [];
-  const countries = Object.keys(grouped).sort();
-  let maxLen = 0;
-  for (const c of countries) if (grouped[c].length > maxLen) maxLen = grouped[c].length;
-
-  for (let i = 0; i < maxLen; i++) {
-    for (const c of countries) {
-      if (grouped[c][i]) {
-        finalServers.push(grouped[c][i]);
-      }
-    }
-  }
-
-  return finalServers.slice(0, 250);
 };
 
-const getLoadBalancedServers = (servers) => {
-  if (!servers || servers.length < 10) return servers;
-  
-  // Create a copy to avoid mutating the cached array
-  const list = [...servers];
-  
-  // Extract top 10 servers by reliability
-  const top10 = list.slice(0, 10);
-  const rest = list.slice(10);
-  
-  // Light shuffle for top 10 to distribute load (but keep reliability bias)
-  for (let i = top10.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [top10[i], top10[j]] = [top10[j], top10[i]];
-  }
-  
-  return [...top10, ...rest];
+const ensureCacheDir = async () => {
+  await fs.mkdir(CACHE_DIR, { recursive: true });
 };
 
-// ── Exported: Fetch and cache servers (called on startup + interval) ──
-const fetchAndCacheServers = async () => {
+const saveDiskServerCache = async (servers, csvData) => {
+  await ensureCacheDir();
+  await fs.writeFile(
+    SERVER_CACHE_FILE,
+    JSON.stringify(
+      {
+        cachedAt: new Date().toISOString(),
+        count: servers.length,
+        data: servers,
+      },
+      null,
+      2,
+    ),
+  );
+  if (csvData) {
+    await fs.writeFile(RAW_CSV_CACHE_FILE, csvData);
+  }
+};
+
+const loadDiskServerCache = async () => {
   try {
-    console.log("[Cache] Fetching fresh data from VPNGate...");
-    const response = await axios.get('https://www.vpngate.net/api/iphone/', axiosConfig);
-    let csvData = response.data;
-    
-    // Also update CSV cache
-    cachedCsv = csvData;
-    lastCsvFetch = Date.now();
-    
-    csvData = csvData.split('\n').filter(line => !line.startsWith('*')).join('\n');
-    const records = parse(csvData, { columns: true, skip_empty_lines: true });
-    const parsedServers = processServers(records);
-    
-    if (parsedServers.length > 0) {
-      cachedServers = parsedServers;
-      lastFetch = Date.now();
-      console.log(`[Cache] ✅ Cached ${parsedServers.length} servers (top reliability: ${parsedServers[0]?.reliability || 0})`);
-    } else {
-      console.warn("[Cache] ⚠️ No servers parsed, keeping old cache");
-    }
-  } catch (err) {
-    console.error("[Cache] ❌ Fetch failed:", err.message);
+    const raw = await fs.readFile(SERVER_CACHE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.data) || parsed.data.length === 0) return [];
+    cachedServers = parsed.data;
+    lastFetch = parsed.cachedAt ? Date.parse(parsed.cachedAt) || Date.now() : Date.now();
+    return cachedServers;
+  } catch (_) {
+    return [];
   }
 };
-exports.fetchAndCacheServers = fetchAndCacheServers;
 
-// ── Helper: Compare Semantic Versions ──
-// Returns 1 if v1 > v2, -1 if v1 < v2, 0 if v1 == v2
+const loadDiskRawCsvCache = async () => {
+  try {
+    const raw = await fs.readFile(RAW_CSV_CACHE_FILE, 'utf-8');
+    if (!raw.trim()) return '';
+    cachedCsv = raw;
+    lastCsvFetch = Date.now();
+    return cachedCsv;
+  } catch (_) {
+    return '';
+  }
+};
+
+const fetchAndCacheServers = async () => {
+  if (refreshPromise) return refreshPromise;
+
+  refreshPromise = (async () => {
+    try {
+      lastRefreshAttempt = Date.now();
+      console.log('[Cache] Fetching fresh data from VPNGate...');
+      const response = await axios.get(VPNGATE_URL, axiosConfig);
+      const csvData = response.data;
+      if (!csvData || csvData.length === 0) {
+        throw new Error('VPNGate returned an empty response');
+      }
+
+      const records = parseCsvData(csvData);
+      const parsedServers = processServers(records);
+      if (parsedServers.length === 0) {
+        throw new Error('No usable VPNGate servers parsed');
+      }
+
+      cachedCsv = csvData;
+      lastCsvFetch = Date.now();
+      cachedServers = sortBestFirst(parsedServers).slice(0, MAX_SERVER_LIMIT);
+      lastFetch = Date.now();
+      await saveDiskServerCache(cachedServers, csvData);
+      console.log(
+        `[Cache] Cached ${cachedServers.length} servers. Top reliability: ${cachedServers[0]?.reliability || 0}`,
+      );
+      return cachedServers;
+    } catch (err) {
+      console.error('[Cache] Fetch failed:', err.message);
+      if (cachedServers.length > 0) return cachedServers;
+
+      const diskServers = await loadDiskServerCache();
+      if (diskServers.length > 0) {
+        console.warn('[Cache] Using last-good disk cache.');
+        return diskServers;
+      }
+
+      return [];
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+};
+
+const shouldRefreshServerCache = () => {
+  const now = Date.now();
+  const isStale = now - lastFetch >= CACHE_TTL;
+  const isTooSmall = cachedServers.length < MIN_CACHE_SERVER_COUNT;
+
+  if (!isStale && !isTooSmall) return false;
+  if (refreshPromise) return true;
+  return now - lastRefreshAttempt >= REFRESH_RETRY_COOLDOWN_MS;
+};
+
 const compareVersions = (v1, v2) => {
-  const parts1 = (v1 || '0.0.0').split('.').map(Number);
-  const parts2 = (v2 || '0.0.0').split('.').map(Number);
+  const parts1 = String(v1 || '0.0.0').split('.').map(Number);
+  const parts2 = String(v2 || '0.0.0').split('.').map(Number);
   for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
-    const n1 = parts1[i] || 0;
-    const n2 = parts2[i] || 0;
+    const n1 = Number.isFinite(parts1[i]) ? parts1[i] : 0;
+    const n2 = Number.isFinite(parts2[i]) ? parts2[i] : 0;
     if (n1 > n2) return 1;
     if (n1 < n2) return -1;
   }
   return 0;
 };
 
-exports.getServers = async (req, res) => {
+const getRawServers = async (req, res) => {
+  try {
+    if (Date.now() - lastCsvFetch < CSV_CACHE_TTL && cachedCsv.length > 0) {
+      res.setHeader('Content-Type', 'text/plain');
+      return res.send(cachedCsv);
+    }
+
+    const response = await axios.get(VPNGATE_URL, axiosConfig);
+    if (response.data && response.data.length > 0) {
+      cachedCsv = response.data;
+      lastCsvFetch = Date.now();
+      await ensureCacheDir();
+      await fs.writeFile(RAW_CSV_CACHE_FILE, cachedCsv);
+    }
+
+    res.setHeader('Content-Type', 'text/plain');
+    return res.send(cachedCsv);
+  } catch (error) {
+    console.error('Error fetching CSV from VPNGate:', error.message);
+    if (cachedCsv.length > 0 || (await loadDiskRawCsvCache())) {
+      res.setHeader('Content-Type', 'text/plain');
+      return res.send(cachedCsv);
+    }
+    return res.status(500).send('Error fetching server list');
+  }
+};
+
+const getServers = async (req, res) => {
   try {
     const clientVersion = req.query.version || '0.0.0';
     const minRequiredVersion = process.env.MIN_APP_VERSION || '1.0.0';
-    
-    // Check if the client version is lower than the minimum required version
+
     if (compareVersions(clientVersion, minRequiredVersion) === -1) {
       return res.status(200).json({
         success: false,
         updateRequired: true,
-        message: "A new version of Arion VPN is available. Please update to the latest version to continue using the service."
+        message:
+          'A new version of Arion VPN is available. Please update to the latest version to continue using the service.',
       });
     }
 
-    if (Date.now() - lastFetch < CACHE_TTL && cachedServers.length > 0) {
-      const balanced = getLoadBalancedServers(cachedServers);
-      return res.status(200).json({ success: true, count: balanced.length, data: balanced });
+    if (shouldRefreshServerCache()) {
+      await fetchAndCacheServers();
     }
 
-    // Cache is stale — fetch fresh
-    await fetchAndCacheServers();
-
-    const balanced = getLoadBalancedServers(cachedServers);
-    res.status(200).json({
+    const selected = selectServersForMode(cachedServers, req.query);
+    return res.status(200).json({
       success: true,
-      count: balanced.length,
-      data: balanced
+      count: selected.data.length,
+      mode: selected.mode,
+      country: selected.country,
+      cacheAgeMs: lastFetch ? Date.now() - lastFetch : null,
+      data: selected.data,
     });
-
   } catch (error) {
-    console.error("Error fetching from VPNGate:", error.message);
-    if (cachedServers.length > 0) {
-      const balanced = getLoadBalancedServers(cachedServers);
-      return res.status(200).json({ success: true, count: balanced.length, data: balanced });
-    }
-    res.status(200).json({ success: true, count: 0, data: [] });
+    console.error('Error serving VPNGate cache:', error.message);
+    const selected = selectServersForMode(cachedServers, req.query);
+    return res.status(200).json({
+      success: true,
+      count: selected.data.length,
+      mode: selected.mode,
+      country: selected.country,
+      cacheAgeMs: lastFetch ? Date.now() - lastFetch : null,
+      data: selected.data,
+    });
   }
 };
 
-// ── Background refresh every 30 minutes ──
-setInterval(fetchAndCacheServers, 30 * 60 * 1000);
+const reportServerFailure = async (req, res) => {
+  const health = recordServerFailure({
+    ipAddress: req.body?.ipAddress,
+    reason: req.body?.reason,
+    country: req.body?.country,
+    appVersion: req.get('X-App-Version') || req.body?.appVersion,
+    platform: req.get('X-App-Platform') || req.body?.platform,
+  });
+
+  if (!health) {
+    return res.status(400).json({
+      success: false,
+      error: 'ipAddress is required.',
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    failures: health.failures,
+    penaltyUntil: new Date(health.penaltyUntil).toISOString(),
+  });
+};
+
+if (process.env.NODE_ENV !== 'test') {
+  setInterval(fetchAndCacheServers, CACHE_TTL);
+}
+
+module.exports = {
+  getServers,
+  getRawServers,
+  reportServerFailure,
+  fetchAndCacheServers,
+  _private: {
+    calculateReliabilityScore,
+    compareVersions,
+    countryMatches,
+    getFlagEmoji,
+    parseCsvData,
+    processServers,
+    selectServersForMode,
+    sortBestFirst,
+    shuffleTopPool,
+    recordServerFailure,
+    getHealthPenalty,
+    shouldRefreshServerCache,
+    saveDiskServerCache,
+    loadDiskServerCache,
+  },
+};

@@ -1,0 +1,172 @@
+process.env.NODE_ENV = 'test';
+process.env.CACHE_DIR = require('fs').mkdtempSync(
+  require('path').join(require('os').tmpdir(), 'arion-cache-'),
+);
+process.env.MIN_APP_VERSION = '1.0.0';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const {
+  getServers,
+  _private: {
+    compareVersions,
+    countryMatches,
+    processServers,
+    recordServerFailure,
+    getHealthPenalty,
+    selectServersForMode,
+    saveDiskServerCache,
+    loadDiskServerCache,
+  },
+} = require('../controllers/serverController');
+
+const encodeConfig = (ip, protocol = 'tcp', port = 443) => {
+  return Buffer.from(`client\nproto ${protocol}\nremote ${ip} ${port}\n`).toString(
+    'base64',
+  );
+};
+
+const record = ({
+  ip,
+  country = 'United States',
+  code = 'US',
+  speed = 100_000_000,
+  ping = 40,
+  uptime = 3_600_000,
+  sessions = 3,
+  host = 'vpn-test',
+  protocol = 'tcp',
+} = {}) => ({
+  '#HostName': host,
+  IP: ip,
+  CountryLong: country,
+  CountryShort: code,
+  Speed: String(speed),
+  Ping: String(ping),
+  Uptime: String(uptime),
+  NumVpnSessions: String(sessions),
+  OpenVPN_ConfigData_Base64: encodeConfig(ip, protocol),
+});
+
+const mockResponse = () => {
+  return {
+    statusCode: null,
+    body: null,
+    headers: {},
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    },
+    setHeader(key, value) {
+      this.headers[key] = value;
+    },
+    send(payload) {
+      this.body = payload;
+      return this;
+    },
+  };
+};
+
+test('compareVersions gates outdated clients', () => {
+  assert.equal(compareVersions('1.0.0', '1.0.0'), 0);
+  assert.equal(compareVersions('1.0.1', '1.0.0'), 1);
+  assert.equal(compareVersions('0.9.9', '1.0.0'), -1);
+  assert.equal(compareVersions(undefined, '1.0.0'), -1);
+});
+
+test('processServers filters blocklist, udp, and weak rows', () => {
+  const servers = processServers([
+    record({ ip: '1.1.1.1', country: 'United States', code: 'US' }),
+    record({ ip: '2.2.2.2', country: 'Romania', code: 'RO' }),
+    record({ ip: '3.3.3.3', protocol: 'udp' }),
+    record({ ip: '4.4.4.4', speed: 100 }),
+    record({ ip: '5.5.5.5', ping: 1200 }),
+    record({ ip: '6.6.6.6', uptime: 10_000 }),
+  ]);
+
+  assert.equal(servers.length, 1);
+  assert.equal(servers[0].ipAddress, '1.1.1.1');
+  assert.equal(servers[0].source, 'vpngate');
+  assert.equal(servers[0].isPremium, false);
+});
+
+test('mode=best returns globally best servers first', () => {
+  const servers = processServers([
+    record({ ip: '1.1.1.1', speed: 10_000_000, ping: 200 }),
+    record({ ip: '2.2.2.2', speed: 250_000_000, ping: 20 }),
+  ]);
+
+  const selected = selectServersForMode(servers, {
+    mode: 'best',
+    spread: 'false',
+  });
+  assert.equal(selected.mode, 'best');
+  assert.equal(selected.data[0].ipAddress, '2.2.2.2');
+});
+
+test('reported failures temporarily penalize unhealthy servers', () => {
+  const servers = processServers([
+    record({ ip: '5.5.5.5', speed: 250_000_000, ping: 20 }),
+    record({ ip: '6.6.6.6', speed: 100_000_000, ping: 40 }),
+  ]);
+
+  recordServerFailure({
+    ipAddress: '5.5.5.5',
+    reason: 'timeout',
+    country: 'United States',
+  });
+
+  assert.ok(getHealthPenalty('5.5.5.5') > 0);
+
+  const selected = selectServersForMode(servers, {
+    mode: 'best',
+    spread: 'false',
+  });
+  assert.equal(selected.data[0].ipAddress, '6.6.6.6');
+  assert.equal(selected.data[1].healthPenalty > 0, true);
+});
+
+test('country filter accepts country code and country name', () => {
+  const servers = processServers([
+    record({ ip: '1.1.1.1', country: 'United States', code: 'US' }),
+    record({ ip: '2.2.2.2', country: 'Japan', code: 'JP' }),
+  ]);
+
+  assert.equal(countryMatches(servers[0], 'US'), true);
+  assert.equal(countryMatches(servers[1], 'Japan'), true);
+
+  const selected = selectServersForMode(servers, {
+    mode: 'country',
+    country: 'US',
+  });
+  assert.equal(selected.data.length, 1);
+  assert.equal(selected.data[0].countryCode, 'US');
+});
+
+test('disk cache stores and reloads last-good servers', async () => {
+  const servers = processServers([
+    record({ ip: '8.8.8.8', country: 'Canada', code: 'CA' }),
+  ]);
+
+  await saveDiskServerCache(servers, 'csv');
+  const loaded = await loadDiskServerCache();
+
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].ipAddress, '8.8.8.8');
+});
+
+test('getServers returns updateRequired before fetching for old clients', async () => {
+  const req = { query: { version: '0.0.1' } };
+  const res = mockResponse();
+
+  await getServers(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.updateRequired, true);
+});
