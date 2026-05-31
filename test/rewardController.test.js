@@ -110,7 +110,7 @@ test('AdMob setup probe is accepted without granting reward', async () => {
   assert.equal(callbackRes.body.reason, 'ssv_setup_probe');
 });
 
-test('signed callback without app reward session does not grant reward', async () => {
+test('signed setup callback without app reward session does not grant reward', async () => {
   const callbackRes = mockResponse();
   await handleAdMobSsv(
     {
@@ -126,6 +126,41 @@ test('signed callback without app reward session does not grant reward', async (
         reward_item: 'boost',
         timestamp: String(Date.now()),
         transaction_id: 'tx-setup-1',
+        user_id: installId,
+        signature: 'test-signature',
+        key_id: '1',
+      },
+    },
+    callbackRes,
+  );
+
+  assert.equal(callbackRes.statusCode, 200);
+  assert.equal(callbackRes.body.success, true);
+  assert.equal(callbackRes.body.rewarded, false);
+  assert.equal(callbackRes.body.reason, 'missing_reward_session');
+});
+
+test('signed callback with unknown app reward session does not grant reward', async () => {
+  const missingSessionData = Buffer.from(
+    JSON.stringify({ v: 1, sid: 'missing-session-id' }),
+    'utf-8',
+  ).toString('base64url');
+  const callbackRes = mockResponse();
+  await handleAdMobSsv(
+    {
+      originalUrl:
+        '/api/v1/rewards/admob-ssv?ad_network=5450213213286189855&ad_unit=2025925938' +
+        `&custom_data=${missingSessionData}&reward_amount=1&reward_item=boost` +
+        `&timestamp=${Date.now()}&transaction_id=tx-setup-2&user_id=${installId}` +
+        '&signature=test-signature&key_id=1',
+      query: {
+        ad_network: '5450213213286189855',
+        ad_unit: '2025925938',
+        custom_data: missingSessionData,
+        reward_amount: '1',
+        reward_item: 'boost',
+        timestamp: String(Date.now()),
+        transaction_id: 'tx-setup-2',
         user_id: installId,
         signature: 'test-signature',
         key_id: '1',

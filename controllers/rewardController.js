@@ -171,6 +171,12 @@ const hasSignedSsvFields = (req) => {
   return Boolean(params.get('signature') && params.get('key_id'));
 };
 
+const getRewardSessionIdFromRequest = (req) => {
+  const customData = decodeRewardCustomData(req.query?.custom_data);
+  const sessionId = typeof customData.sid === 'string' ? customData.sid : '';
+  return sessionId.trim() || null;
+};
+
 const verifyAdMobSsvCallback = async (req) => {
   if (shouldSkipSsvVerification()) {
     return { verified: false, skipped: true };
@@ -359,6 +365,15 @@ const handleAdMobSsv = async (req, res) => {
       });
     }
 
+    const sessionId = getRewardSessionIdFromRequest(req);
+    if (!sessionId) {
+      return res.json({
+        success: true,
+        rewarded: false,
+        reason: 'missing_reward_session',
+      });
+    }
+
     await verifyAdMobSsvCallback(req);
 
     if (!expectedAdUnitMatches(req.query?.ad_unit?.toString())) {
@@ -375,8 +390,6 @@ const handleAdMobSsv = async (req, res) => {
       });
     }
 
-    const customData = decodeRewardCustomData(req.query?.custom_data);
-    const sessionId = customData.sid;
     const store = await loadRewardStore();
     pruneExpiredSessions(store);
     pruneOldTransactions(store);
@@ -445,6 +458,7 @@ module.exports = {
     encodeRewardCustomData,
     expectedAdUnitMatches,
     getSignedSsvContent,
+    getRewardSessionIdFromRequest,
     hasSignedSsvFields,
     normalizeInstallId,
     verifyAdMobSsvCallback,
