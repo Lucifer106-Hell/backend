@@ -90,3 +90,52 @@ test('reward session plus verified SSV callback grants Time Bank', async () => {
   assert.ok(statusRes.body.premiumUntil);
   assert.equal(statusRes.body.rewardedAdsUsedToday, 1);
 });
+
+test('AdMob setup probe is accepted without granting reward', async () => {
+  const callbackRes = mockResponse();
+  await handleAdMobSsv(
+    {
+      originalUrl:
+        '/api/v1/rewards/admob-ssv?user_id=91e5582a-ab19-485a-9194-5e844fbb15f7',
+      query: {
+        user_id: '91e5582a-ab19-485a-9194-5e844fbb15f7',
+      },
+    },
+    callbackRes,
+  );
+
+  assert.equal(callbackRes.statusCode, 200);
+  assert.equal(callbackRes.body.success, true);
+  assert.equal(callbackRes.body.rewarded, false);
+  assert.equal(callbackRes.body.reason, 'ssv_setup_probe');
+});
+
+test('signed callback without app reward session does not grant reward', async () => {
+  const callbackRes = mockResponse();
+  await handleAdMobSsv(
+    {
+      originalUrl:
+        '/api/v1/rewards/admob-ssv?ad_network=5450213213286189855&ad_unit=2025925938' +
+        '&reward_amount=1&reward_item=boost' +
+        `&timestamp=${Date.now()}&transaction_id=tx-setup-1&user_id=${installId}` +
+        '&signature=test-signature&key_id=1',
+      query: {
+        ad_network: '5450213213286189855',
+        ad_unit: '2025925938',
+        reward_amount: '1',
+        reward_item: 'boost',
+        timestamp: String(Date.now()),
+        transaction_id: 'tx-setup-1',
+        user_id: installId,
+        signature: 'test-signature',
+        key_id: '1',
+      },
+    },
+    callbackRes,
+  );
+
+  assert.equal(callbackRes.statusCode, 200);
+  assert.equal(callbackRes.body.success, true);
+  assert.equal(callbackRes.body.rewarded, false);
+  assert.equal(callbackRes.body.reason, 'reward_session_not_found');
+});

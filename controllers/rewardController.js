@@ -94,7 +94,13 @@ const pruneOldTransactions = (store) => {
 };
 
 const decodeBase64Url = (value) => {
-  const normalized = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+  let decoded = String(value || '');
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch (_) {
+    // Keep the original value if it is already decoded or malformed.
+  }
+  const normalized = decoded.replace(/-/g, '+').replace(/_/g, '/');
   const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
   return Buffer.from(padded, 'base64');
 };
@@ -139,21 +145,30 @@ const getAdMobPublicKeys = async () => {
 
 const getSignedSsvContent = (originalUrl) => {
   const queryString = originalUrl.split('?')[1] || '';
+  const params = new URLSearchParams(queryString);
+  const signature = params.get('signature');
+  const keyId = params.get('key_id');
+  if (!signature) throw new Error('Missing SSV signature');
+  if (!keyId) throw new Error('Missing SSV key_id');
+
   const signatureMarker = 'signature=';
   const signatureIndex = queryString.indexOf(signatureMarker);
   if (signatureIndex < 1) throw new Error('Missing SSV signature');
 
-  const signedContent = queryString.slice(0, signatureIndex - 1);
-  const signatureAndKey = queryString.slice(signatureIndex);
-  const keyMarker = 'key_id=';
-  const keyIndex = signatureAndKey.indexOf(keyMarker);
-  if (keyIndex < 1) throw new Error('Missing SSV key_id');
-
-  const signature = signatureAndKey.slice(signatureMarker.length, keyIndex - 1);
-  const keyId = signatureAndKey.slice(keyIndex + keyMarker.length);
-  if (!signature || !keyId) throw new Error('Invalid SSV signature fields');
+  const signedContentEnd =
+    queryString[signatureIndex - 1] === '&' ? signatureIndex - 1 : signatureIndex;
+  const signedContent = queryString.slice(0, signedContentEnd);
+  if (!signedContent) throw new Error('Missing signed SSV content');
 
   return { signedContent, signature, keyId };
+};
+
+const hasSignedSsvFields = (req) => {
+  if (req.query?.signature && req.query?.key_id) return true;
+  const queryString = req.originalUrl?.split('?')[1] || '';
+  if (!queryString) return false;
+  const params = new URLSearchParams(queryString);
+  return Boolean(params.get('signature') && params.get('key_id'));
 };
 
 const verifyAdMobSsvCallback = async (req) => {
@@ -334,6 +349,16 @@ const getRewardStatus = async (req, res) => {
 
 const handleAdMobSsv = async (req, res) => {
   try {
+    // The AdMob console can send setup/verification probes before real signed
+    // reward callbacks exist. Accept those probes, but never grant anything.
+    if (!hasSignedSsvFields(req)) {
+      return res.json({
+        success: true,
+        rewarded: false,
+        reason: 'ssv_setup_probe',
+      });
+    }
+
     await verifyAdMobSsvCallback(req);
 
     if (!expectedAdUnitMatches(req.query?.ad_unit?.toString())) {
@@ -343,7 +368,11 @@ const handleAdMobSsv = async (req, res) => {
     const installId = normalizeInstallId(req.query?.user_id);
     const transactionId = req.query?.transaction_id?.toString();
     if (!installId || !transactionId) {
-      return res.status(400).json({ success: false, error: 'Missing reward identity.' });
+      return res.json({
+        success: true,
+        rewarded: false,
+        reason: 'missing_reward_identity',
+      });
     }
 
     const customData = decodeRewardCustomData(req.query?.custom_data);
@@ -416,6 +445,7 @@ module.exports = {
     encodeRewardCustomData,
     expectedAdUnitMatches,
     getSignedSsvContent,
+    hasSignedSsvFields,
     normalizeInstallId,
     verifyAdMobSsvCallback,
     loadRewardStore,
