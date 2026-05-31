@@ -3,6 +3,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const axios = require('axios');
 const { GoogleAuth } = require('google-auth-library');
+const { Pool } = require('pg');
 
 const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, '..', '.cache');
 const REWARD_STORE_FILE = path.join(CACHE_DIR, 'rewards.json');
@@ -20,12 +21,105 @@ const KEY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 let rewardStore = null;
 let admobKeyCache = { fetchedAt: 0, keys: new Map() };
 let googleAuthClientPromise = null;
+let pgPool = null;
+let pgSchemaReady = false;
 
 const emptyStore = () => ({
   users: {},
   sessions: {},
   transactions: {},
 });
+
+const usePostgresRewardStore = () => {
+  return Boolean(process.env.DATABASE_URL);
+};
+
+const getPgPool = () => {
+  if (pgPool) return pgPool;
+  if (!process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL is not configured');
+  }
+
+  const ssl =
+    process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false };
+  pgPool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl,
+    max: Number(process.env.DATABASE_POOL_MAX || 5),
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 8_000,
+  });
+  return pgPool;
+};
+
+const ensurePostgresSchema = async () => {
+  if (!usePostgresRewardStore() || pgSchemaReady) return;
+  const pool = getPgPool();
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS arion_reward_users (
+      install_id TEXT PRIMARY KEY,
+      premium_until TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS arion_reward_sessions (
+      session_id TEXT PRIMARY KEY,
+      install_id TEXT NOT NULL REFERENCES arion_reward_users(install_id) ON DELETE CASCADE,
+      reward_minutes INTEGER NOT NULL,
+      nonce TEXT,
+      integrity JSONB NOT NULL DEFAULT '{}'::jsonb,
+      client_granted BOOLEAN NOT NULL DEFAULT FALSE,
+      client_granted_at TIMESTAMPTZ,
+      client_transaction_id TEXT,
+      ssv_verified_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_arion_reward_sessions_install_id
+      ON arion_reward_sessions(install_id);
+    CREATE INDEX IF NOT EXISTS idx_arion_reward_sessions_expires_at
+      ON arion_reward_sessions(expires_at);
+
+    CREATE TABLE IF NOT EXISTS arion_reward_daily_usage (
+      install_id TEXT NOT NULL REFERENCES arion_reward_users(install_id) ON DELETE CASCADE,
+      day DATE NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (install_id, day)
+    );
+
+    CREATE TABLE IF NOT EXISTS arion_reward_transactions (
+      transaction_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      install_id TEXT NOT NULL REFERENCES arion_reward_users(install_id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      reward_minutes INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_arion_reward_transactions_install_id
+      ON arion_reward_transactions(install_id);
+    CREATE INDEX IF NOT EXISTS idx_arion_reward_transactions_session_id
+      ON arion_reward_transactions(session_id);
+  `);
+  pgSchemaReady = true;
+};
+
+const prunePostgresRewardData = async (client) => {
+  await client.query(`
+    DELETE FROM arion_reward_sessions
+    WHERE expires_at <= NOW() AND client_granted = FALSE
+  `);
+  await client.query(`
+    DELETE FROM arion_reward_sessions
+    WHERE created_at < NOW() - INTERVAL '30 days'
+  `);
+  await client.query(`
+    DELETE FROM arion_reward_transactions
+    WHERE created_at < NOW() - INTERVAL '30 days'
+  `);
+};
 
 const ensureCacheDir = async () => {
   await fs.mkdir(CACHE_DIR, { recursive: true });
@@ -62,6 +156,13 @@ const clampRewardMinutes = (value) => {
 };
 
 const randomId = () => crypto.randomBytes(24).toString('base64url');
+
+const toIsoStringOrNull = (value) => {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toISOString();
+};
 
 const getUserRecord = (store, installId) => {
   store.users[installId] = {
@@ -303,13 +404,34 @@ const createRewardSession = async (req, res) => {
       nonce,
     });
 
+    const now = Date.now();
+    const sessionId = randomId();
+    const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
+
+    if (usePostgresRewardStore()) {
+      await createPostgresRewardSession({
+        sessionId,
+        installId,
+        rewardMinutes,
+        nonce,
+        integrity,
+        expiresAt,
+      });
+
+      return res.json({
+        success: true,
+        sessionId,
+        userId: installId,
+        customData: encodeRewardCustomData({ v: 1, sid: sessionId }),
+        expiresAt,
+        store: 'postgres',
+      });
+    }
+
     const store = await loadRewardStore();
     pruneExpiredSessions(store);
     pruneOldTransactions(store);
 
-    const now = Date.now();
-    const sessionId = randomId();
-    const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
     store.sessions[sessionId] = {
       installId,
       rewardMinutes,
@@ -343,6 +465,11 @@ const getRewardStatus = async (req, res) => {
     return res.status(400).json({ success: false, error: 'Invalid install id.' });
   }
 
+  if (usePostgresRewardStore()) {
+    const status = await getPostgresRewardStatus(installId);
+    return res.json(status);
+  }
+
   const store = await loadRewardStore();
   const user = getUserRecord(store, installId);
   const premiumUntil = user.premiumUntil || null;
@@ -357,6 +484,79 @@ const getRewardStatus = async (req, res) => {
     rewardedAdsLeftToday: Math.max(0, MAX_REWARDED_ADS_PER_DAY - usedToday),
     serverTime: new Date().toISOString(),
   });
+};
+
+const createPostgresRewardSession = async ({
+  sessionId,
+  installId,
+  rewardMinutes,
+  nonce,
+  integrity,
+  expiresAt,
+}) => {
+  await ensurePostgresSchema();
+  const pool = getPgPool();
+  await pool.query(
+    `INSERT INTO arion_reward_users (install_id)
+     VALUES ($1)
+     ON CONFLICT (install_id) DO NOTHING`,
+    [installId],
+  );
+  await pool.query(
+    `INSERT INTO arion_reward_sessions (
+       session_id,
+       install_id,
+       reward_minutes,
+       nonce,
+       integrity,
+       expires_at
+     )
+     VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+    [
+      sessionId,
+      installId,
+      rewardMinutes,
+      nonce || null,
+      JSON.stringify(integrity || {}),
+      expiresAt,
+    ],
+  );
+};
+
+const getPostgresRewardStatus = async (installId) => {
+  await ensurePostgresSchema();
+  const pool = getPgPool();
+  const [userResult, usageResult] = await Promise.all([
+    pool.query(
+      `SELECT premium_until
+       FROM arion_reward_users
+       WHERE install_id = $1`,
+      [installId],
+    ),
+    pool.query(
+      `SELECT "count"
+       FROM arion_reward_daily_usage
+       WHERE install_id = $1 AND day = $2::date`,
+      [installId, todayKey()],
+    ),
+  ]);
+
+  const premiumUntil = userResult.rows[0]?.premium_until || null;
+  const premiumUntilIso = toIsoStringOrNull(premiumUntil);
+  const premiumActive = premiumUntilIso
+    ? Date.parse(premiumUntilIso) > Date.now()
+    : false;
+  const usedToday = Number(usageResult.rows[0]?.count || 0);
+
+  return {
+    success: true,
+    premiumActive,
+    premiumUntil: premiumActive ? premiumUntilIso : null,
+    rewardedAdsUsedToday: usedToday,
+    rewardedAdsLeftToday: Math.max(0, MAX_REWARDED_ADS_PER_DAY - usedToday),
+    serverTime: new Date().toISOString(),
+    store: 'postgres',
+  };
 };
 
 const grantRewardForSession = async ({
@@ -454,12 +654,222 @@ const grantRewardForSession = async ({
   };
 };
 
+const grantPostgresRewardForSession = async ({
+  installId,
+  sessionId,
+  transactionId,
+  source,
+}) => {
+  await ensurePostgresSchema();
+  const client = await getPgPool().connect();
+  try {
+    await client.query('BEGIN');
+    await prunePostgresRewardData(client);
+
+    const sessionResult = await client.query(
+      `SELECT *
+       FROM arion_reward_sessions
+       WHERE session_id = $1
+       FOR UPDATE`,
+      [sessionId],
+    );
+    const session = sessionResult.rows[0];
+    if (!session || session.install_id !== installId) {
+      await client.query('COMMIT');
+      return {
+        success: true,
+        rewarded: false,
+        reason: 'reward_session_not_found',
+      };
+    }
+
+    await client.query(
+      `INSERT INTO arion_reward_users (install_id)
+       VALUES ($1)
+       ON CONFLICT (install_id) DO NOTHING`,
+      [installId],
+    );
+
+    const userResult = await client.query(
+      `SELECT premium_until
+       FROM arion_reward_users
+       WHERE install_id = $1
+       FOR UPDATE`,
+      [installId],
+    );
+    const user = userResult.rows[0] || {};
+
+    const day = todayKey();
+    await client.query(
+      `INSERT INTO arion_reward_daily_usage (install_id, day, "count")
+       VALUES ($1, $2::date, 0)
+       ON CONFLICT (install_id, day) DO NOTHING`,
+      [installId, day],
+    );
+
+    const usageResult = await client.query(
+      `SELECT "count"
+       FROM arion_reward_daily_usage
+       WHERE install_id = $1 AND day = $2::date
+       FOR UPDATE`,
+      [installId, day],
+    );
+    const usedToday = Number(usageResult.rows[0]?.count || 0);
+
+    if (session.client_granted || session.ssv_verified_at) {
+      if (transactionId) {
+        await client.query(
+          `INSERT INTO arion_reward_transactions (
+             transaction_id,
+             session_id,
+             install_id,
+             source,
+             reward_minutes
+           )
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (transaction_id) DO NOTHING`,
+          [transactionId, sessionId, installId, source, session.reward_minutes],
+        );
+      }
+      if (source === 'ssv') {
+        await client.query(
+          `UPDATE arion_reward_sessions
+           SET ssv_verified_at = COALESCE(ssv_verified_at, NOW())
+           WHERE session_id = $1`,
+          [sessionId],
+        );
+      }
+      await client.query('COMMIT');
+      return {
+        success: true,
+        rewarded: true,
+        duplicate: true,
+        rewardMinutes: clampRewardMinutes(session.reward_minutes),
+        premiumUntil: toIsoStringOrNull(user.premium_until),
+        rewardedAdsUsedToday: usedToday,
+        rewardedAdsLeftToday: Math.max(0, MAX_REWARDED_ADS_PER_DAY - usedToday),
+      };
+    }
+
+    if (transactionId) {
+      const transactionResult = await client.query(
+        `SELECT transaction_id
+         FROM arion_reward_transactions
+         WHERE transaction_id = $1`,
+        [transactionId],
+      );
+      if (transactionResult.rowCount > 0) {
+        await client.query('COMMIT');
+        return { success: true, duplicate: true };
+      }
+    }
+
+    if (usedToday >= MAX_REWARDED_ADS_PER_DAY) {
+      await client.query(
+        `DELETE FROM arion_reward_sessions
+         WHERE session_id = $1`,
+        [sessionId],
+      );
+      await client.query('COMMIT');
+      return {
+        success: true,
+        rewarded: false,
+        reason: 'daily_cap_reached',
+        rewardedAdsUsedToday: usedToday,
+        rewardedAdsLeftToday: 0,
+      };
+    }
+
+    const rewardMinutes = clampRewardMinutes(session.reward_minutes);
+    const now = Date.now();
+    const currentUntil = user.premium_until;
+    const currentUntilMs = currentUntil ? Date.parse(currentUntil) : 0;
+    const baseTime =
+      Number.isFinite(currentUntilMs) && currentUntilMs > now ? currentUntilMs : now;
+    const premiumUntil = new Date(baseTime + rewardMinutes * 60 * 1000);
+
+    await client.query(
+      `UPDATE arion_reward_users
+       SET premium_until = $2, updated_at = NOW()
+       WHERE install_id = $1`,
+      [installId, premiumUntil],
+    );
+    await client.query(
+      `UPDATE arion_reward_daily_usage
+       SET "count" = "count" + 1
+       WHERE install_id = $1 AND day = $2::date`,
+      [installId, day],
+    );
+
+    if (transactionId) {
+      await client.query(
+        `INSERT INTO arion_reward_transactions (
+           transaction_id,
+           session_id,
+           install_id,
+           source,
+           reward_minutes
+         )
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (transaction_id) DO NOTHING`,
+        [transactionId, sessionId, installId, source, rewardMinutes],
+      );
+    }
+
+    if (source === 'client') {
+      await client.query(
+        `UPDATE arion_reward_sessions
+         SET client_granted = TRUE,
+             client_granted_at = NOW(),
+             client_transaction_id = $2
+         WHERE session_id = $1`,
+        [sessionId, transactionId],
+      );
+    } else {
+      await client.query(
+        `UPDATE arion_reward_sessions
+         SET ssv_verified_at = NOW()
+         WHERE session_id = $1`,
+        [sessionId],
+      );
+    }
+
+    await client.query('COMMIT');
+    return {
+      success: true,
+      rewarded: true,
+      rewardMinutes,
+      premiumUntil: premiumUntil.toISOString(),
+      rewardedAdsUsedToday: usedToday + 1,
+      rewardedAdsLeftToday: Math.max(
+        0,
+        MAX_REWARDED_ADS_PER_DAY - (usedToday + 1),
+      ),
+    };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
 const claimClientReward = async (req, res) => {
   try {
     const installId = normalizeInstallId(req.body?.installId || req.get('X-Install-ID'));
     const sessionId = normalizeSessionId(req.body?.sessionId);
     if (!installId || !sessionId) {
       return res.status(400).json({ success: false, error: 'Invalid reward claim.' });
+    }
+
+    if (usePostgresRewardStore()) {
+      const result = await grantPostgresRewardForSession({
+        installId,
+        sessionId,
+        transactionId: `client:${sessionId}`,
+        source: 'client',
+      });
+      return res.json(result);
     }
 
     const store = await loadRewardStore();
@@ -519,6 +929,16 @@ const handleAdMobSsv = async (req, res) => {
       });
     }
 
+    if (usePostgresRewardStore()) {
+      const result = await grantPostgresRewardForSession({
+        installId,
+        sessionId,
+        transactionId,
+        source: 'ssv',
+      });
+      return res.json(result);
+    }
+
     const store = await loadRewardStore();
     pruneExpiredSessions(store);
     pruneOldTransactions(store);
@@ -553,9 +973,12 @@ module.exports = {
     getRewardSessionIdFromRequest,
     hasSignedSsvFields,
     grantRewardForSession,
+    grantPostgresRewardForSession,
+    usePostgresRewardStore,
     normalizeSessionId,
     normalizeInstallId,
     verifyAdMobSsvCallback,
+    ensurePostgresSchema,
     loadRewardStore,
   },
 };
