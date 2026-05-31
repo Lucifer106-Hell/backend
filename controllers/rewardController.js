@@ -177,6 +177,12 @@ const getRewardSessionIdFromRequest = (req) => {
   return sessionId.trim() || null;
 };
 
+const normalizeSessionId = (value) => {
+  const sessionId = typeof value === 'string' ? value.trim() : '';
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(sessionId)) return null;
+  return sessionId;
+};
+
 const verifyAdMobSsvCallback = async (req) => {
   if (shouldSkipSsvVerification()) {
     return { verified: false, skipped: true };
@@ -353,6 +359,129 @@ const getRewardStatus = async (req, res) => {
   });
 };
 
+const grantRewardForSession = async ({
+  store,
+  installId,
+  sessionId,
+  transactionId,
+  source,
+}) => {
+  const now = Date.now();
+  const session = store.sessions[sessionId];
+  if (!session || session.installId !== installId) {
+    return {
+      success: true,
+      rewarded: false,
+      reason: 'reward_session_not_found',
+    };
+  }
+
+  const user = getUserRecord(store, installId);
+  if (session.clientGranted) {
+    const day = todayKey();
+    const usedToday = user.dailyRewards[day] || 0;
+    if (transactionId && !store.transactions[transactionId]) {
+      store.transactions[transactionId] = {
+        installId,
+        sessionId,
+        source,
+        createdAt: new Date(now).toISOString(),
+      };
+    }
+    if (source === 'ssv') delete store.sessions[sessionId];
+    return {
+      success: true,
+      rewarded: true,
+      duplicate: true,
+      rewardMinutes: clampRewardMinutes(session.rewardMinutes),
+      premiumUntil: user.premiumUntil || null,
+      rewardedAdsUsedToday: usedToday,
+      rewardedAdsLeftToday: Math.max(0, MAX_REWARDED_ADS_PER_DAY - usedToday),
+    };
+  }
+
+  if (transactionId && store.transactions[transactionId]) {
+    return { success: true, duplicate: true };
+  }
+
+  const day = todayKey();
+  const usedToday = user.dailyRewards[day] || 0;
+  if (usedToday >= MAX_REWARDED_ADS_PER_DAY) {
+    delete store.sessions[sessionId];
+    return {
+      success: true,
+      rewarded: false,
+      reason: 'daily_cap_reached',
+      rewardedAdsUsedToday: usedToday,
+      rewardedAdsLeftToday: 0,
+    };
+  }
+
+  const rewardMinutes = clampRewardMinutes(session.rewardMinutes);
+  const currentUntil = user.premiumUntil ? Date.parse(user.premiumUntil) : 0;
+  const baseTime = Number.isFinite(currentUntil) && currentUntil > now ? currentUntil : now;
+  const premiumUntil = new Date(baseTime + rewardMinutes * 60 * 1000).toISOString();
+
+  user.premiumUntil = premiumUntil;
+  user.dailyRewards[day] = usedToday + 1;
+  user.transactions[transactionId] = {
+    rewardMinutes,
+    source,
+    createdAt: new Date(now).toISOString(),
+  };
+  store.transactions[transactionId] = {
+    installId,
+    sessionId,
+    source,
+    createdAt: new Date(now).toISOString(),
+  };
+
+  if (source === 'client') {
+    session.clientGranted = true;
+    session.clientGrantedAt = new Date(now).toISOString();
+    session.clientTransactionId = transactionId;
+  } else {
+    delete store.sessions[sessionId];
+  }
+
+  return {
+    success: true,
+    rewarded: true,
+    rewardMinutes,
+    premiumUntil,
+    rewardedAdsUsedToday: usedToday + 1,
+    rewardedAdsLeftToday: Math.max(0, MAX_REWARDED_ADS_PER_DAY - (usedToday + 1)),
+  };
+};
+
+const claimClientReward = async (req, res) => {
+  try {
+    const installId = normalizeInstallId(req.body?.installId || req.get('X-Install-ID'));
+    const sessionId = normalizeSessionId(req.body?.sessionId);
+    if (!installId || !sessionId) {
+      return res.status(400).json({ success: false, error: 'Invalid reward claim.' });
+    }
+
+    const store = await loadRewardStore();
+    pruneExpiredSessions(store);
+    pruneOldTransactions(store);
+
+    const result = await grantRewardForSession({
+      store,
+      installId,
+      sessionId,
+      transactionId: `client:${sessionId}`,
+      source: 'client',
+    });
+
+    await saveRewardStore();
+    return res.json(result);
+  } catch (error) {
+    console.error('[Reward] Failed to claim client reward:', error.message);
+    return res.status(403).json({ success: false, error: 'Reward claim failed.' });
+  }
+};
+
 const handleAdMobSsv = async (req, res) => {
   try {
     // The AdMob console can send setup/verification probes before real signed
@@ -394,54 +523,16 @@ const handleAdMobSsv = async (req, res) => {
     pruneExpiredSessions(store);
     pruneOldTransactions(store);
 
-    if (store.transactions[transactionId]) {
-      return res.json({ success: true, duplicate: true });
-    }
-
-    const session = store.sessions[sessionId];
-    if (!session || session.installId !== installId) {
-      return res.json({
-        success: true,
-        rewarded: false,
-        reason: 'reward_session_not_found',
-      });
-    }
-
-    const user = getUserRecord(store, installId);
-    const day = todayKey();
-    const usedToday = user.dailyRewards[day] || 0;
-    if (usedToday >= MAX_REWARDED_ADS_PER_DAY) {
-      delete store.sessions[sessionId];
-      await saveRewardStore();
-      return res.json({ success: true, rewarded: false, reason: 'daily_cap_reached' });
-    }
-
-    const rewardMinutes = clampRewardMinutes(session.rewardMinutes);
-    const now = Date.now();
-    const currentUntil = user.premiumUntil ? Date.parse(user.premiumUntil) : 0;
-    const baseTime = Number.isFinite(currentUntil) && currentUntil > now ? currentUntil : now;
-    const premiumUntil = new Date(baseTime + rewardMinutes * 60 * 1000).toISOString();
-
-    user.premiumUntil = premiumUntil;
-    user.dailyRewards[day] = usedToday + 1;
-    user.transactions[transactionId] = {
-      rewardMinutes,
-      createdAt: new Date(now).toISOString(),
-    };
-    store.transactions[transactionId] = {
+    const result = await grantRewardForSession({
+      store,
       installId,
       sessionId,
-      createdAt: new Date(now).toISOString(),
-    };
-    delete store.sessions[sessionId];
+      transactionId,
+      source: 'ssv',
+    });
 
     await saveRewardStore();
-    return res.json({
-      success: true,
-      rewarded: true,
-      rewardMinutes,
-      premiumUntil,
-    });
+    return res.json(result);
   } catch (error) {
     console.error('[Reward] Invalid AdMob SSV callback:', error.message);
     return res.status(403).json({ success: false, error: 'Invalid SSV callback.' });
@@ -449,6 +540,7 @@ const handleAdMobSsv = async (req, res) => {
 };
 
 module.exports = {
+  claimClientReward,
   createRewardSession,
   getRewardStatus,
   handleAdMobSsv,
@@ -460,6 +552,8 @@ module.exports = {
     getSignedSsvContent,
     getRewardSessionIdFromRequest,
     hasSignedSsvFields,
+    grantRewardForSession,
+    normalizeSessionId,
     normalizeInstallId,
     verifyAdMobSsvCallback,
     loadRewardStore,

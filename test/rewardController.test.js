@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 const {
+  claimClientReward,
   createRewardSession,
   getRewardStatus,
   handleAdMobSsv,
@@ -88,6 +89,68 @@ test('reward session plus verified SSV callback grants Time Bank', async () => {
   assert.equal(statusRes.body.success, true);
   assert.equal(statusRes.body.premiumActive, true);
   assert.ok(statusRes.body.premiumUntil);
+  assert.equal(statusRes.body.rewardedAdsUsedToday, 1);
+});
+
+test('client earned callback grants Time Bank without waiting for SSV', async () => {
+  const clientInstallId = 'clientclaimabcdefghijklmnopqrstuvwxyz';
+  const sessionRes = mockResponse();
+  await createRewardSession(
+    {
+      body: {
+        installId: clientInstallId,
+        rewardMinutes: 15,
+        nonce: 'nonce-client-claim',
+      },
+      get: () => undefined,
+    },
+    sessionRes,
+  );
+
+  const claimRes = mockResponse();
+  await claimClientReward(
+    {
+      body: {
+        installId: clientInstallId,
+        sessionId: sessionRes.body.sessionId,
+      },
+      get: () => undefined,
+    },
+    claimRes,
+  );
+
+  assert.equal(claimRes.statusCode, 200);
+  assert.equal(claimRes.body.success, true);
+  assert.equal(claimRes.body.rewarded, true);
+  assert.equal(claimRes.body.rewardMinutes, 15);
+  assert.ok(claimRes.body.premiumUntil);
+
+  const duplicateClaimRes = mockResponse();
+  await claimClientReward(
+    {
+      body: {
+        installId: clientInstallId,
+        sessionId: sessionRes.body.sessionId,
+      },
+      get: () => undefined,
+    },
+    duplicateClaimRes,
+  );
+
+  assert.equal(duplicateClaimRes.statusCode, 200);
+  assert.equal(duplicateClaimRes.body.success, true);
+  assert.equal(duplicateClaimRes.body.duplicate, true);
+
+  const statusRes = mockResponse();
+  await getRewardStatus(
+    {
+      query: { installId: clientInstallId },
+      get: () => undefined,
+    },
+    statusRes,
+  );
+
+  assert.equal(statusRes.body.premiumActive, true);
   assert.equal(statusRes.body.rewardedAdsUsedToday, 1);
 });
 
