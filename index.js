@@ -6,6 +6,7 @@ const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const dotenv = require('dotenv');
 const serverRoutes = require('./routes/serverRoutes');
+const rewardRoutes = require('./routes/rewardRoutes');
 const { fetchAndCacheServers } = require('./controllers/serverController');
 
 dotenv.config();
@@ -23,9 +24,15 @@ const apiLimiter = rateLimit({
 });
 
 const requireApiKey = (req, res, next) => {
+  if (req.originalUrl.startsWith('/api/v1/rewards/admob-ssv')) return next();
   if (!process.env.API_KEY) return next();
   if (req.get('X-API-Key') === process.env.API_KEY) return next();
   return res.status(401).json({ success: false, error: 'Unauthorized client.' });
+};
+
+const apiRateLimit = (req, res, next) => {
+  if (req.originalUrl.startsWith('/api/v1/rewards/admob-ssv')) return next();
+  return apiLimiter(req, res, next);
 };
 
 // Middleware
@@ -34,7 +41,13 @@ app.use(helmet());
 app.use(cors({
   origin: '*', // Allow all origins for mobile apps (can't restrict by domain)
   methods: ['GET', 'POST'],
-  allowedHeaders: ['Content-Type', 'X-API-Key', 'X-App-Version', 'X-App-Platform'],
+  allowedHeaders: [
+    'Content-Type',
+    'X-API-Key',
+    'X-App-Version',
+    'X-App-Platform',
+    'X-Install-ID',
+  ],
 }));
 app.use(express.json({ limit: '16kb' }));
 if (process.env.NODE_ENV !== 'production') {
@@ -42,11 +55,12 @@ if (process.env.NODE_ENV !== 'production') {
 }
 
 // Apply rate limiting to API routes
-app.use('/api/', apiLimiter);
+app.use('/api/', apiRateLimit);
 app.use('/api/', requireApiKey);
 
 // Routes
 app.use('/api/v1/servers', serverRoutes);
+app.use('/api/v1/rewards', rewardRoutes);
 
 app.get('/', (req, res) => {
   res.send('<h1>Arion VPN API is Live 🚀</h1><p>Use <b>/api/v1/servers</b> to get the server list.</p>');

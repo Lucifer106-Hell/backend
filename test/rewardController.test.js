@@ -1,0 +1,92 @@
+process.env.NODE_ENV = 'test';
+process.env.ADMOB_SSV_DISABLE_SIGNATURE_VERIFICATION = 'true';
+process.env.CACHE_DIR = require('fs').mkdtempSync(
+  require('path').join(require('os').tmpdir(), 'arion-rewards-'),
+);
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const {
+  createRewardSession,
+  getRewardStatus,
+  handleAdMobSsv,
+} = require('../controllers/rewardController');
+
+const mockResponse = () => {
+  return {
+    statusCode: 200,
+    body: null,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    },
+  };
+};
+
+const installId = 'abcdefghijklmnopqrstuvwxyz123456';
+
+test('reward session plus verified SSV callback grants Time Bank', async () => {
+  const sessionRes = mockResponse();
+  await createRewardSession(
+    {
+      body: {
+        installId,
+        rewardMinutes: 20,
+        nonce: 'nonce-test',
+      },
+      get: () => undefined,
+    },
+    sessionRes,
+  );
+
+  assert.equal(sessionRes.statusCode, 200);
+  assert.equal(sessionRes.body.success, true);
+  assert.ok(sessionRes.body.customData);
+
+  const customData = encodeURIComponent(sessionRes.body.customData);
+  const callbackRes = mockResponse();
+  await handleAdMobSsv(
+    {
+      originalUrl:
+        `/api/v1/rewards/admob-ssv?ad_network=5450213213286189855&ad_unit=1234567890` +
+        `&custom_data=${customData}&reward_amount=1&reward_item=boost` +
+        `&timestamp=${Date.now()}&transaction_id=tx-test-1&user_id=${installId}` +
+        '&signature=test-signature&key_id=1',
+      query: {
+        ad_network: '5450213213286189855',
+        ad_unit: '1234567890',
+        custom_data: sessionRes.body.customData,
+        reward_amount: '1',
+        reward_item: 'boost',
+        timestamp: String(Date.now()),
+        transaction_id: 'tx-test-1',
+        user_id: installId,
+      },
+    },
+    callbackRes,
+  );
+
+  assert.equal(callbackRes.statusCode, 200);
+  assert.equal(callbackRes.body.success, true);
+  assert.equal(callbackRes.body.rewarded, true);
+  assert.equal(callbackRes.body.rewardMinutes, 20);
+
+  const statusRes = mockResponse();
+  await getRewardStatus(
+    {
+      query: { installId },
+      get: () => undefined,
+    },
+    statusRes,
+  );
+
+  assert.equal(statusRes.body.success, true);
+  assert.equal(statusRes.body.premiumActive, true);
+  assert.ok(statusRes.body.premiumUntil);
+  assert.equal(statusRes.body.rewardedAdsUsedToday, 1);
+});
