@@ -11,6 +11,8 @@ const ADMOB_KEYS_URL = 'https://www.gstatic.com/admob/reward/verifier-keys.json'
 const SESSION_TTL_MS = Number(process.env.REWARD_SESSION_TTL_MS || 15 * 60 * 1000);
 const MAX_REWARDED_ADS_PER_DAY = Number(process.env.MAX_REWARDED_ADS_PER_DAY || 8);
 const DEFAULT_REWARD_MINUTES = Number(process.env.DEFAULT_REWARD_MINUTES || 15);
+const DEFAULT_ADMOB_REWARDED_AD_UNIT_ID =
+  'ca-app-pub-9675623947509274/2025925938';
 const MIN_REWARD_MINUTES = 15;
 const MAX_REWARD_MINUTES = 30;
 const KEY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -174,7 +176,7 @@ const verifyAdMobSsvCallback = async (req) => {
 };
 
 const expectedAdUnitMatches = (callbackAdUnit) => {
-  const expected = process.env.ADMOB_REWARDED_AD_UNIT_ID;
+  const expected = process.env.ADMOB_REWARDED_AD_UNIT_ID || DEFAULT_ADMOB_REWARDED_AD_UNIT_ID;
   if (!expected || !callbackAdUnit) return true;
   const expectedLeaf = expected.split('/').pop();
   return callbackAdUnit === expected || callbackAdUnit === expectedLeaf;

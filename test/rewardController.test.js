@@ -53,13 +53,13 @@ test('reward session plus verified SSV callback grants Time Bank', async () => {
   await handleAdMobSsv(
     {
       originalUrl:
-        `/api/v1/rewards/admob-ssv?ad_network=5450213213286189855&ad_unit=1234567890` +
+        `/api/v1/rewards/admob-ssv?ad_network=5450213213286189855&ad_unit=2025925938` +
         `&custom_data=${customData}&reward_amount=1&reward_item=boost` +
         `&timestamp=${Date.now()}&transaction_id=tx-test-1&user_id=${installId}` +
         '&signature=test-signature&key_id=1',
       query: {
         ad_network: '5450213213286189855',
-        ad_unit: '1234567890',
+        ad_unit: '2025925938',
         custom_data: sessionRes.body.customData,
         reward_amount: '1',
         reward_item: 'boost',
