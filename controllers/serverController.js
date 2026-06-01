@@ -19,6 +19,18 @@ const clampNumber = (value, min, max) => {
 
 const CACHE_TTL = Number(process.env.CACHE_TTL_MS || 30 * 60 * 1000);
 const CSV_CACHE_TTL = Number(process.env.CSV_CACHE_TTL_MS || 30 * 60 * 1000);
+const SERVER_LIST_BROWSER_MAX_AGE_SECONDS = Number(
+  process.env.SERVER_LIST_BROWSER_MAX_AGE_SECONDS || 60,
+);
+const SERVER_LIST_CDN_MAX_AGE_SECONDS = Number(
+  process.env.SERVER_LIST_CDN_MAX_AGE_SECONDS || 30 * 60,
+);
+const SMART_ROUTE_CDN_MAX_AGE_SECONDS = Number(
+  process.env.SMART_ROUTE_CDN_MAX_AGE_SECONDS || 5 * 60,
+);
+const SERVER_LIST_STALE_WHILE_REVALIDATE_SECONDS = Number(
+  process.env.SERVER_LIST_STALE_WHILE_REVALIDATE_SECONDS || 60 * 60,
+);
 const REFRESH_RETRY_COOLDOWN_MS = Number(
   process.env.REFRESH_RETRY_COOLDOWN_MS || 5 * 60 * 1000,
 );
@@ -45,6 +57,29 @@ const VPNGATE_URL =
 const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, '..', '.cache');
 const SERVER_CACHE_FILE = path.join(CACHE_DIR, 'servers.json');
 const RAW_CSV_CACHE_FILE = path.join(CACHE_DIR, 'raw.csv');
+
+const setNoStoreHeaders = (res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+};
+
+const setServerListCacheHeaders = (res, query = {}) => {
+  const mode = String(query.mode || 'default').toLowerCase();
+  const cdnMaxAge =
+    mode === 'best' ? SMART_ROUTE_CDN_MAX_AGE_SECONDS : SERVER_LIST_CDN_MAX_AGE_SECONDS;
+  const cacheControl = [
+    'public',
+    `max-age=${SERVER_LIST_BROWSER_MAX_AGE_SECONDS}`,
+    `s-maxage=${cdnMaxAge}`,
+    `stale-while-revalidate=${SERVER_LIST_STALE_WHILE_REVALIDATE_SECONDS}`,
+  ].join(', ');
+
+  res.setHeader('Cache-Control', cacheControl);
+  res.setHeader('CDN-Cache-Control', `public, max-age=${cdnMaxAge}`);
+  res.setHeader('Cloudflare-CDN-Cache-Control', `public, max-age=${cdnMaxAge}`);
+  res.setHeader('Vary', 'Accept-Encoding');
+};
 
 const axiosConfig = {
   timeout: Number(process.env.VPNGATE_TIMEOUT_MS || 15000),
@@ -449,6 +484,7 @@ const compareVersions = (v1, v2) => {
 
 const getRawServers = async (req, res) => {
   try {
+    setServerListCacheHeaders(res, { mode: 'raw' });
     if (Date.now() - lastCsvFetch < CSV_CACHE_TTL && cachedCsv.length > 0) {
       res.setHeader('Content-Type', 'text/plain');
       return res.send(cachedCsv);
@@ -476,10 +512,12 @@ const getRawServers = async (req, res) => {
 
 const getServers = async (req, res) => {
   try {
+    setServerListCacheHeaders(res, req.query);
     const clientVersion = req.query.version || '0.0.0';
     const minRequiredVersion = process.env.MIN_APP_VERSION || '1.0.0';
 
     if (compareVersions(clientVersion, minRequiredVersion) === -1) {
+      setNoStoreHeaders(res);
       return res.status(200).json({
         success: false,
         updateRequired: true,
@@ -502,6 +540,7 @@ const getServers = async (req, res) => {
       data: selected.data,
     });
   } catch (error) {
+    setServerListCacheHeaders(res, req.query);
     console.error('Error serving VPNGate cache:', error.message);
     const selected = selectServersForMode(cachedServers, req.query);
     return res.status(200).json({
@@ -516,6 +555,7 @@ const getServers = async (req, res) => {
 };
 
 const reportServerFailure = async (req, res) => {
+  setNoStoreHeaders(res);
   const health = recordServerFailure({
     ipAddress: req.body?.ipAddress,
     reason: req.body?.reason,
@@ -560,6 +600,8 @@ module.exports = {
     recordServerFailure,
     getHealthPenalty,
     shouldRefreshServerCache,
+    setNoStoreHeaders,
+    setServerListCacheHeaders,
     saveDiskServerCache,
     loadDiskServerCache,
   },

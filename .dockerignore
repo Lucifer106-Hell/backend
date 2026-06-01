@@ -1,0 +1,11 @@
+node_modules
+npm-debug.log
+.git
+.github
+.env
+.env.*
+!.env.example
+.cache
+fallback_csv.txt
+fallback_servers.json
+Webshare*.txt

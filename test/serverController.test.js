@@ -16,6 +16,8 @@ const {
     recordServerFailure,
     getHealthPenalty,
     selectServersForMode,
+    setNoStoreHeaders,
+    setServerListCacheHeaders,
     saveDiskServerCache,
     loadDiskServerCache,
   },
@@ -169,4 +171,31 @@ test('getServers returns updateRequired before fetching for old clients', async 
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.success, false);
   assert.equal(res.body.updateRequired, true);
+  assert.equal(res.headers['Cache-Control'], 'no-store');
+});
+
+test('server list responses include CDN cache headers', () => {
+  const res = mockResponse();
+  setServerListCacheHeaders(res, { mode: 'default' });
+
+  assert.match(res.headers['Cache-Control'], /s-maxage=1800/);
+  assert.equal(res.headers['CDN-Cache-Control'], 'public, max-age=1800');
+  assert.equal(res.headers['Cloudflare-CDN-Cache-Control'], 'public, max-age=1800');
+});
+
+test('Smart Route responses use shorter CDN cache TTL', () => {
+  const res = mockResponse();
+  setServerListCacheHeaders(res, { mode: 'best' });
+
+  assert.match(res.headers['Cache-Control'], /s-maxage=300/);
+  assert.equal(res.headers['CDN-Cache-Control'], 'public, max-age=300');
+});
+
+test('user-specific routes can be marked no-store', () => {
+  const res = mockResponse();
+  setNoStoreHeaders(res);
+
+  assert.equal(res.headers['Cache-Control'], 'no-store');
+  assert.equal(res.headers['CDN-Cache-Control'], 'no-store');
+  assert.equal(res.headers['Cloudflare-CDN-Cache-Control'], 'no-store');
 });
