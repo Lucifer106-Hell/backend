@@ -226,6 +226,14 @@ const shouldSkipSsvVerification = () => {
   );
 };
 
+const allowClientRewardGrant = () => {
+  if (process.env.ALLOW_CLIENT_REWARD_GRANT === 'true') return true;
+  return (
+    process.env.NODE_ENV === 'test' &&
+    process.env.ADMOB_SSV_DISABLE_SIGNATURE_VERIFICATION === 'true'
+  );
+};
+
 const getAdMobPublicKeys = async () => {
   if (
     admobKeyCache.keys.size > 0 &&
@@ -862,6 +870,14 @@ const claimClientReward = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid reward claim.' });
     }
 
+    if (!allowClientRewardGrant()) {
+      return res.json({
+        success: true,
+        rewarded: false,
+        reason: 'waiting_for_ssv',
+      });
+    }
+
     if (usePostgresRewardStore()) {
       const result = await grantPostgresRewardForSession({
         installId,
@@ -980,5 +996,6 @@ module.exports = {
     verifyAdMobSsvCallback,
     ensurePostgresSchema,
     loadRewardStore,
+    allowClientRewardGrant,
   },
 };

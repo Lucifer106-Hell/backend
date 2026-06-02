@@ -1,5 +1,6 @@
 process.env.NODE_ENV = 'test';
 process.env.ADMOB_SSV_DISABLE_SIGNATURE_VERIFICATION = 'true';
+delete process.env.DATABASE_URL;
 process.env.CACHE_DIR = require('fs').mkdtempSync(
   require('path').join(require('os').tmpdir(), 'arion-rewards-'),
 );
@@ -152,6 +153,65 @@ test('client earned callback grants Time Bank without waiting for SSV', async ()
 
   assert.equal(statusRes.body.premiumActive, true);
   assert.equal(statusRes.body.rewardedAdsUsedToday, 1);
+});
+
+test('client callback waits for SSV when production fallback is disabled', async () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousAllowClientRewardGrant = process.env.ALLOW_CLIENT_REWARD_GRANT;
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_CLIENT_REWARD_GRANT = 'false';
+
+  try {
+    const clientInstallId = 'ssvonlyabcdefghijklmnopqrstuvwxyz123';
+    const sessionRes = mockResponse();
+    await createRewardSession(
+      {
+        body: {
+          installId: clientInstallId,
+          rewardMinutes: 15,
+          nonce: 'nonce-ssv-only',
+        },
+        get: () => undefined,
+      },
+      sessionRes,
+    );
+
+    const claimRes = mockResponse();
+    await claimClientReward(
+      {
+        body: {
+          installId: clientInstallId,
+          sessionId: sessionRes.body.sessionId,
+        },
+        get: () => undefined,
+      },
+      claimRes,
+    );
+
+    assert.equal(claimRes.statusCode, 200);
+    assert.equal(claimRes.body.success, true);
+    assert.equal(claimRes.body.rewarded, false);
+    assert.equal(claimRes.body.reason, 'waiting_for_ssv');
+
+    const statusRes = mockResponse();
+    await getRewardStatus(
+      {
+        query: { installId: clientInstallId },
+        get: () => undefined,
+      },
+      statusRes,
+    );
+
+    assert.equal(statusRes.body.premiumActive, false);
+    assert.equal(statusRes.body.rewardedAdsUsedToday, 0);
+  } finally {
+    process.env.NODE_ENV = previousNodeEnv;
+    if (previousAllowClientRewardGrant === undefined) {
+      delete process.env.ALLOW_CLIENT_REWARD_GRANT;
+    } else {
+      process.env.ALLOW_CLIENT_REWARD_GRANT = previousAllowClientRewardGrant;
+    }
+  }
 });
 
 test('AdMob setup probe is accepted without granting reward', async () => {
