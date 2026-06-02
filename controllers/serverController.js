@@ -28,6 +28,9 @@ const SERVER_LIST_CDN_MAX_AGE_SECONDS = Number(
 const SMART_ROUTE_CDN_MAX_AGE_SECONDS = Number(
   process.env.SMART_ROUTE_CDN_MAX_AGE_SECONDS || 5 * 60,
 );
+const BALANCED_SERVER_CDN_MAX_AGE_SECONDS = Number(
+  process.env.BALANCED_SERVER_CDN_MAX_AGE_SECONDS || 5 * 60,
+);
 const SERVER_LIST_STALE_WHILE_REVALIDATE_SECONDS = Number(
   process.env.SERVER_LIST_STALE_WHILE_REVALIDATE_SECONDS || 60 * 60,
 );
@@ -57,6 +60,16 @@ const VPNGATE_URL =
 const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, '..', '.cache');
 const SERVER_CACHE_FILE = path.join(CACHE_DIR, 'servers.json');
 const RAW_CSV_CACHE_FILE = path.join(CACHE_DIR, 'raw.csv');
+const SERVER_HEALTH_CACHE_FILE = path.join(CACHE_DIR, 'server-health.json');
+const TARGET_COUNTRY_CODES = (process.env.TARGET_COUNTRY_CODES || 'JP,KR')
+  .split(',')
+  .map((code) => code.trim().toUpperCase())
+  .filter(Boolean);
+const TARGET_COUNTRY_POOL_SIZE = clampNumber(
+  process.env.TARGET_COUNTRY_POOL_SIZE || 20,
+  10,
+  40,
+);
 
 const setNoStoreHeaders = (res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -66,8 +79,12 @@ const setNoStoreHeaders = (res) => {
 
 const setServerListCacheHeaders = (res, query = {}) => {
   const mode = String(query.mode || 'default').toLowerCase();
-  const cdnMaxAge =
-    mode === 'best' ? SMART_ROUTE_CDN_MAX_AGE_SECONDS : SERVER_LIST_CDN_MAX_AGE_SECONDS;
+  const isBalancedMode = ['arion', 'target', 'balanced', 'jk'].includes(mode);
+  const cdnMaxAge = isBalancedMode
+    ? BALANCED_SERVER_CDN_MAX_AGE_SECONDS
+    : mode === 'best'
+      ? SMART_ROUTE_CDN_MAX_AGE_SECONDS
+      : SERVER_LIST_CDN_MAX_AGE_SECONDS;
   const cacheControl = [
     'public',
     `max-age=${SERVER_LIST_BROWSER_MAX_AGE_SECONDS}`,
@@ -98,6 +115,55 @@ const blockedCountries = new Set([
   'Viet Nam',
   'Romania',
 ]);
+
+let serverHealthLoaded = false;
+
+const parseTimestampMs = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const saveDiskHealthCache = async () => {
+  await ensureCacheDir();
+  await fs.writeFile(
+    SERVER_HEALTH_CACHE_FILE,
+    JSON.stringify(
+      {
+        cachedAt: new Date().toISOString(),
+        data: Object.fromEntries(serverHealth.entries()),
+      },
+      null,
+      2,
+    ),
+  );
+};
+
+const loadDiskHealthCache = async () => {
+  if (serverHealthLoaded) return;
+  serverHealthLoaded = true;
+  try {
+    const raw = await fs.readFile(SERVER_HEALTH_CACHE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    const entries = Object.entries(parsed.data || {});
+    const now = Date.now();
+    for (const [ipAddress, health] of entries) {
+      const penaltyUntil = parseTimestampMs(health?.penaltyUntil);
+      if (!health || penaltyUntil <= now) continue;
+      serverHealth.set(ipAddress, {
+        failures: Number(health.failures) || 1,
+        reason: health.reason || 'connect_failed',
+        country: health.country || null,
+        appVersion: health.appVersion || null,
+        platform: health.platform || null,
+        lastFailureAt: health.lastFailureAt || new Date().toISOString(),
+        penaltyUntil,
+      });
+    }
+  } catch (_) {
+    // Health cache is optional and will be recreated after the next report.
+  }
+};
 
 const pruneExpiredHealth = () => {
   const now = Date.now();
@@ -139,6 +205,9 @@ const recordServerFailure = ({ ipAddress, reason, country, appVersion, platform 
     penaltyUntil: Date.now() + HEALTH_PENALTY_MS,
   };
   serverHealth.set(ipAddress, health);
+  void saveDiskHealthCache().catch((error) => {
+    console.warn('[Health] Failed to save server health cache:', error.message);
+  });
   return health;
 };
 
@@ -263,8 +332,78 @@ const countryMatches = (server, country) => {
   );
 };
 
+const isTargetCountryServer = (server) => {
+  const countryCode = String(server.countryCode || '').toUpperCase();
+  const country = normalizeCountry(server.country);
+  return (
+    TARGET_COUNTRY_CODES.includes(countryCode) ||
+    country.includes('japan') ||
+    country.includes('korea')
+  );
+};
+
+const dedupeServers = (servers) => {
+  const seen = new Set();
+  const result = [];
+  for (const server of servers) {
+    const key = `${server.ipAddress || server.id || ''}:${server.countryCode || ''}`;
+    if (key === ':' || seen.has(key)) continue;
+    seen.add(key);
+    result.push(server);
+  }
+  return result;
+};
+
+const interleaveCountryGroups = (groups, limit) => {
+  const result = [];
+  const maxLength = groups.reduce(
+    (max, group) => Math.max(max, group.length),
+    0,
+  );
+
+  for (let index = 0; index < maxLength && result.length < limit; index++) {
+    for (const group of groups) {
+      if (index >= group.length) continue;
+      result.push(group[index]);
+      if (result.length >= limit) break;
+    }
+  }
+
+  return dedupeServers(result).slice(0, limit);
+};
+
+const buildTargetBalancedList = (servers, { limit, spread = true } = {}) => {
+  const scoredServers = servers
+    .filter(isTargetCountryServer)
+    .map(applyHealthPenalty);
+  const grouped = TARGET_COUNTRY_CODES.map((countryCode) => {
+    const group = sortBestFirst(
+      scoredServers.filter((server) => {
+        const serverCountryCode = String(server.countryCode || '').toUpperCase();
+        const country = normalizeCountry(server.country);
+        if (serverCountryCode === countryCode) return true;
+        if (countryCode === 'JP') return country.includes('japan');
+        if (countryCode === 'KR') return country.includes('korea');
+        return false;
+      }),
+    );
+    return spread ? shuffleTopPool(group, TARGET_COUNTRY_POOL_SIZE) : group;
+  });
+
+  const balanced = interleaveCountryGroups(grouped, limit);
+  if (balanced.length >= limit) return balanced;
+
+  const fillers = dedupeServers(
+    sortBestFirst(scoredServers).filter(
+      (server) => !balanced.some((current) => current.ipAddress === server.ipAddress),
+    ),
+  );
+  return dedupeServers([...balanced, ...fillers]).slice(0, limit);
+};
+
 const selectServersForMode = (servers, query = {}) => {
   const mode = String(query.mode || 'default').toLowerCase();
+  const isBalancedMode = ['arion', 'target', 'balanced', 'jk'].includes(mode);
   const country = query.country || query.countryCode;
   const limit = clampLimit(query.limit);
   const spread = query.spread !== 'false';
@@ -274,7 +413,9 @@ const selectServersForMode = (servers, query = {}) => {
 
   list = list.map(applyHealthPenalty);
 
-  if (mode === 'best') {
+  if (isBalancedMode) {
+    list = buildTargetBalancedList(servers, { limit, spread });
+  } else if (mode === 'best') {
     list = sortBestFirst(list);
     if (spread) list = shuffleTopPool(list);
   } else if (mode === 'country') {
@@ -289,7 +430,7 @@ const selectServersForMode = (servers, query = {}) => {
 
   return {
     mode,
-    country: country || null,
+    country: country || (isBalancedMode ? TARGET_COUNTRY_CODES.join(',') : null),
     data: list.slice(0, limit),
   };
 };
@@ -530,6 +671,7 @@ const getServers = async (req, res) => {
       await fetchAndCacheServers();
     }
 
+    await loadDiskHealthCache();
     const selected = selectServersForMode(cachedServers, req.query);
     return res.status(200).json({
       success: true,
@@ -542,6 +684,7 @@ const getServers = async (req, res) => {
   } catch (error) {
     setServerListCacheHeaders(res, req.query);
     console.error('Error serving VPNGate cache:', error.message);
+    await loadDiskHealthCache();
     const selected = selectServersForMode(cachedServers, req.query);
     return res.status(200).json({
       success: true,
@@ -556,6 +699,7 @@ const getServers = async (req, res) => {
 
 const reportServerFailure = async (req, res) => {
   setNoStoreHeaders(res);
+  await loadDiskHealthCache();
   const health = recordServerFailure({
     ipAddress: req.body?.ipAddress,
     reason: req.body?.reason,
@@ -604,8 +748,12 @@ module.exports = {
     recordServerFailure,
     getHealthPenalty,
     shouldRefreshServerCache,
+    buildTargetBalancedList,
+    isTargetCountryServer,
     setNoStoreHeaders,
     setServerListCacheHeaders,
+    loadDiskHealthCache,
+    saveDiskHealthCache,
     saveDiskServerCache,
     loadDiskServerCache,
   },

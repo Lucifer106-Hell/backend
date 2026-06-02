@@ -16,6 +16,8 @@ const {
     recordServerFailure,
     getHealthPenalty,
     selectServersForMode,
+    buildTargetBalancedList,
+    isTargetCountryServer,
     setNoStoreHeaders,
     setServerListCacheHeaders,
     saveDiskServerCache,
@@ -150,6 +152,54 @@ test('country filter accepts country code and country name', () => {
   assert.equal(selected.data[0].countryCode, 'US');
 });
 
+test('mode=arion balances Japan and Korea and excludes other countries', () => {
+  const servers = processServers([
+    record({ ip: '1.1.1.1', country: 'Japan', code: 'JP', speed: 250_000_000 }),
+    record({ ip: '2.2.2.2', country: 'Japan', code: 'JP', speed: 200_000_000 }),
+    record({ ip: '3.3.3.3', country: 'Korea Republic of', code: 'KR', speed: 240_000_000 }),
+    record({ ip: '4.4.4.4', country: 'Korea Republic of', code: 'KR', speed: 190_000_000 }),
+    record({ ip: '5.5.5.5', country: 'United States', code: 'US', speed: 500_000_000 }),
+  ]);
+
+  const selected = selectServersForMode(servers, {
+    mode: 'arion',
+    limit: '4',
+    spread: 'false',
+  });
+
+  assert.equal(selected.mode, 'arion');
+  assert.equal(selected.country, 'JP,KR');
+  assert.equal(selected.data.length, 4);
+  assert.deepEqual(
+    selected.data.map((server) => server.countryCode),
+    ['JP', 'KR', 'JP', 'KR'],
+  );
+  assert.equal(selected.data.some((server) => server.countryCode === 'US'), false);
+});
+
+test('target balanced list uses health penalties before interleaving', () => {
+  const servers = processServers([
+    record({ ip: '10.0.0.1', country: 'Japan', code: 'JP', speed: 300_000_000, ping: 10 }),
+    record({ ip: '10.0.0.2', country: 'Japan', code: 'JP', speed: 250_000_000, ping: 20 }),
+    record({ ip: '10.0.0.3', country: 'Korea Republic of', code: 'KR', speed: 260_000_000, ping: 20 }),
+  ]);
+
+  recordServerFailure({
+    ipAddress: '10.0.0.1',
+    reason: 'connect_failed',
+    country: 'Japan',
+  });
+
+  const selected = buildTargetBalancedList(servers, {
+    limit: 3,
+    spread: false,
+  });
+
+  assert.equal(isTargetCountryServer(selected[0]), true);
+  assert.equal(selected[0].countryCode, 'JP');
+  assert.equal(selected[0].ipAddress, '10.0.0.2');
+});
+
 test('disk cache stores and reloads last-good servers', async () => {
   const servers = processServers([
     record({ ip: '8.8.8.8', country: 'Canada', code: 'CA' }),
@@ -186,6 +236,14 @@ test('server list responses include CDN cache headers', () => {
 test('Smart Route responses use shorter CDN cache TTL', () => {
   const res = mockResponse();
   setServerListCacheHeaders(res, { mode: 'best' });
+
+  assert.match(res.headers['Cache-Control'], /s-maxage=300/);
+  assert.equal(res.headers['CDN-Cache-Control'], 'public, max-age=300');
+});
+
+test('Arion balanced responses use shorter CDN cache TTL', () => {
+  const res = mockResponse();
+  setServerListCacheHeaders(res, { mode: 'arion' });
 
   assert.match(res.headers['Cache-Control'], /s-maxage=300/);
   assert.equal(res.headers['CDN-Cache-Control'], 'public, max-age=300');
