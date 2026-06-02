@@ -578,8 +578,12 @@ const reportServerFailure = async (req, res) => {
   });
 };
 
-if (process.env.NODE_ENV !== 'test') {
-  setInterval(fetchAndCacheServers, CACHE_TTL);
+if (
+  process.env.NODE_ENV !== 'test' &&
+  process.env.ENABLE_BACKGROUND_CACHE_REFRESH === 'true'
+) {
+  const refreshTimer = setInterval(fetchAndCacheServers, CACHE_TTL);
+  if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
 }
 
 module.exports = {

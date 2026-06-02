@@ -72,14 +72,23 @@ app.get('/health', (req, res) => {
 });
 
 const PORT = process.env.PORT || 5000;
+const PREWARM_SERVER_CACHE_ON_STARTUP =
+  process.env.PREWARM_SERVER_CACHE_ON_STARTUP === 'true';
 
-app.listen(PORT, '0.0.0.0', async () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
-  
-  // ── PRE-WARM CACHE on startup ──
-  // This ensures the very first user request gets instant data,
-  // especially important after Render cold starts
+
+  if (!PREWARM_SERVER_CACHE_ON_STARTUP) {
+    console.log('[Startup] Server cache prewarm skipped.');
+    return;
+  }
+
   console.log('[Startup] Pre-warming server cache...');
-  await fetchAndCacheServers();
-  console.log('[Startup] Cache is hot and ready! 🔥');
+  fetchAndCacheServers()
+    .then(() => {
+      console.log('[Startup] Cache is hot and ready.');
+    })
+    .catch((error) => {
+      console.warn('[Startup] Cache prewarm failed:', error.message);
+    });
 });
