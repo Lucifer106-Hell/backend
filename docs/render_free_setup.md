@@ -12,9 +12,16 @@ state persistently.
 ## Free-Hour Strategy
 
 Render free gives a small monthly pool of free instance hours. One service can
-fit, but the margin is tight in 31-day months. The repo no longer includes a
-scheduled GitHub keep-alive workflow, so the service can sleep when no users are
-active.
+fit, but the margin is tight in 31-day months.
+
+This repo includes a cheap GitHub Actions keep-alive workflow that pings only:
+
+```text
+/health
+```
+
+It does not warm `/api/v1/servers`, so it keeps Render awake without repeatedly
+fetching VPNGate data.
 
 Default Render-friendly settings:
 
@@ -26,9 +33,22 @@ ENABLE_BACKGROUND_CACHE_REFRESH=false
 With these defaults:
 
 - `/health` does not warm the VPNGate cache.
-- Cold starts do not immediately fetch VPNGate.
+- Startup does not immediately fetch VPNGate.
 - Server list cache refreshes on demand when `/api/v1/servers` is requested.
 - Rewards stay persistent because `DATABASE_URL` points to Supabase.
+
+## 24-Hour Mode
+
+The keep-alive workflow runs every 10 minutes and keeps the backend awake 24/7.
+This is okay for one free Render web service:
+
+```text
+31 days x 24 hours = 744 hours
+Render free limit = 750 hours
+```
+
+Do not add another free web service or preview service in the same Render
+workspace unless you are ready to upgrade, because the free-hour margin is small.
 
 ## Render Environment Variables
 
