@@ -3,6 +3,7 @@ process.env.CACHE_DIR = require('fs').mkdtempSync(
   require('path').join(require('os').tmpdir(), 'arion-cache-'),
 );
 process.env.MIN_APP_VERSION = '1.0.0';
+process.env.MIN_APP_BUILD_NUMBER = '2';
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -11,6 +12,7 @@ const {
   getServers,
   _private: {
     compareVersions,
+    isClientBuildAllowed,
     countryMatches,
     processServers,
     recordServerFailure,
@@ -78,9 +80,25 @@ const mockResponse = () => {
 
 test('compareVersions gates outdated clients', () => {
   assert.equal(compareVersions('1.0.0', '1.0.0'), 0);
+  assert.equal(compareVersions('1.0.0+2', '1.0.0'), 0);
   assert.equal(compareVersions('1.0.1', '1.0.0'), 1);
   assert.equal(compareVersions('0.9.9', '1.0.0'), -1);
   assert.equal(compareVersions(undefined, '1.0.0'), -1);
+});
+
+test('isClientBuildAllowed gates same-version old build numbers', () => {
+  assert.equal(
+    isClientBuildAllowed({ clientVersion: '1.0.0', clientBuild: '1' }),
+    false,
+  );
+  assert.equal(
+    isClientBuildAllowed({ clientVersion: '1.0.0', clientBuild: '2' }),
+    true,
+  );
+  assert.equal(
+    isClientBuildAllowed({ clientVersion: '1.0.1', clientBuild: '1' }),
+    true,
+  );
 });
 
 test('processServers filters blocklist, udp, and weak rows', () => {

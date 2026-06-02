@@ -611,9 +611,16 @@ const shouldRefreshServerCache = () => {
   return now - lastRefreshAttempt >= REFRESH_RETRY_COOLDOWN_MS;
 };
 
+const parseVersionParts = (version) => {
+  return String(version || '0.0.0')
+    .split(/[+-]/)[0]
+    .split('.')
+    .map((part) => Number(part));
+};
+
 const compareVersions = (v1, v2) => {
-  const parts1 = String(v1 || '0.0.0').split('.').map(Number);
-  const parts2 = String(v2 || '0.0.0').split('.').map(Number);
+  const parts1 = parseVersionParts(v1);
+  const parts2 = parseVersionParts(v2);
   for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
     const n1 = Number.isFinite(parts1[i]) ? parts1[i] : 0;
     const n2 = Number.isFinite(parts2[i]) ? parts2[i] : 0;
@@ -621,6 +628,31 @@ const compareVersions = (v1, v2) => {
     if (n1 < n2) return -1;
   }
   return 0;
+};
+
+const readPositiveInt = (value, fallback = 0) => {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const readHeader = (req, name) => {
+  if (typeof req.get === 'function') return req.get(name);
+  const headers = req.headers || {};
+  return headers[name] || headers[name.toLowerCase()];
+};
+
+const isClientBuildAllowed = ({ clientVersion, clientBuild }) => {
+  const minRequiredVersion = process.env.MIN_APP_VERSION || '1.0.1';
+  const minRequiredBuild = readPositiveInt(
+    process.env.MIN_APP_BUILD_NUMBER || '2',
+    2,
+  );
+  const versionCompare = compareVersions(clientVersion, minRequiredVersion);
+
+  if (versionCompare < 0) return false;
+  if (versionCompare > 0) return true;
+
+  return readPositiveInt(clientBuild, 0) >= minRequiredBuild;
 };
 
 const getRawServers = async (req, res) => {
@@ -654,14 +686,17 @@ const getRawServers = async (req, res) => {
 const getServers = async (req, res) => {
   try {
     setServerListCacheHeaders(res, req.query);
-    const clientVersion = req.query.version || '0.0.0';
-    const minRequiredVersion = process.env.MIN_APP_VERSION || '1.0.0';
+    const clientVersion =
+      req.query.version || readHeader(req, 'X-App-Version') || '0.0.0';
+    const clientBuild = req.query.build || readHeader(req, 'X-App-Build') || '0';
 
-    if (compareVersions(clientVersion, minRequiredVersion) === -1) {
+    if (!isClientBuildAllowed({ clientVersion, clientBuild })) {
       setNoStoreHeaders(res);
       return res.status(200).json({
         success: false,
         updateRequired: true,
+        minVersion: process.env.MIN_APP_VERSION || '1.0.1',
+        minBuild: readPositiveInt(process.env.MIN_APP_BUILD_NUMBER || '2', 2),
         message:
           'A new version of Arion VPN is available. Please update to the latest version to continue using the service.',
       });
@@ -738,6 +773,7 @@ module.exports = {
   _private: {
     calculateReliabilityScore,
     compareVersions,
+    isClientBuildAllowed,
     countryMatches,
     getFlagEmoji,
     parseCsvData,
