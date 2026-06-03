@@ -227,11 +227,11 @@ const shouldSkipSsvVerification = () => {
 };
 
 const allowClientRewardGrant = () => {
+  if (process.env.ALLOW_CLIENT_REWARD_GRANT === 'false') return false;
   if (process.env.ALLOW_CLIENT_REWARD_GRANT === 'true') return true;
-  return (
-    process.env.NODE_ENV === 'test' &&
-    process.env.ADMOB_SSV_DISABLE_SIGNATURE_VERIFICATION === 'true'
-  );
+  // Rewarded ads are credited only after the app receives Google's
+  // onUserEarnedReward callback. SSV still validates/audits the grant later.
+  return true;
 };
 
 const getAdMobPublicKeys = async () => {

@@ -155,6 +155,54 @@ test('client earned callback grants Time Bank without waiting for SSV', async ()
   assert.equal(statusRes.body.rewardedAdsUsedToday, 1);
 });
 
+test('production client earned callback grants unless SSV-only mode is forced', async () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousAllowClientRewardGrant = process.env.ALLOW_CLIENT_REWARD_GRANT;
+  process.env.NODE_ENV = 'production';
+  delete process.env.ALLOW_CLIENT_REWARD_GRANT;
+
+  try {
+    const clientInstallId = 'prodclientgrantabcdefghijklmnopqrstuvwxyz';
+    const sessionRes = mockResponse();
+    await createRewardSession(
+      {
+        body: {
+          installId: clientInstallId,
+          rewardMinutes: 15,
+          nonce: 'nonce-prod-client-claim',
+        },
+        get: () => undefined,
+      },
+      sessionRes,
+    );
+
+    const claimRes = mockResponse();
+    await claimClientReward(
+      {
+        body: {
+          installId: clientInstallId,
+          sessionId: sessionRes.body.sessionId,
+        },
+        get: () => undefined,
+      },
+      claimRes,
+    );
+
+    assert.equal(claimRes.statusCode, 200);
+    assert.equal(claimRes.body.success, true);
+    assert.equal(claimRes.body.rewarded, true);
+    assert.equal(claimRes.body.rewardMinutes, 15);
+    assert.ok(claimRes.body.premiumUntil);
+  } finally {
+    process.env.NODE_ENV = previousNodeEnv;
+    if (previousAllowClientRewardGrant === undefined) {
+      delete process.env.ALLOW_CLIENT_REWARD_GRANT;
+    } else {
+      process.env.ALLOW_CLIENT_REWARD_GRANT = previousAllowClientRewardGrant;
+    }
+  }
+});
+
 test('client callback waits for SSV when production fallback is disabled', async () => {
   const previousNodeEnv = process.env.NODE_ENV;
   const previousAllowClientRewardGrant = process.env.ALLOW_CLIENT_REWARD_GRANT;
