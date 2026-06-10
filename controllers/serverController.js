@@ -407,14 +407,42 @@ const selectServersForMode = (servers, query = {}) => {
   const country = query.country || query.countryCode;
   const limit = clampLimit(query.limit);
   const spread = query.spread !== 'false';
+
+  // Apply Firewall Bypass (port 443) and DPI Evasion (no DHCP failures) filters
+  let filteredServers = [...servers];
+  const filterBy443 = query.firewallBypass === 'true';
+  const filterByDhcp = query.dpiEvasion === 'true';
+
+  if (filterBy443 || filterByDhcp) {
+    let candidates = filteredServers;
+    if (filterBy443) {
+      candidates = candidates.filter((s) => s.remotePort === 443);
+    }
+    if (filterByDhcp) {
+      candidates = candidates.filter((s) => {
+        const health = serverHealth.get(s.ipAddress);
+        if (health && health.failures > 0) {
+          const reason = String(health.reason || '').toLowerCase();
+          if (reason.includes('dhcp')) {
+            return false;
+          }
+        }
+        return true;
+      });
+    }
+    if (candidates.length > 0) {
+      filteredServers = candidates;
+    }
+  }
+
   let list = country
-    ? servers.filter((server) => countryMatches(server, country))
-    : [...servers];
+    ? filteredServers.filter((server) => countryMatches(server, country))
+    : [...filteredServers];
 
   list = list.map(applyHealthPenalty);
 
   if (isBalancedMode) {
-    list = buildTargetBalancedList(servers, { limit, spread });
+    list = buildTargetBalancedList(filteredServers, { limit, spread });
   } else if (mode === 'best') {
     list = sortBestFirst(list);
     if (spread) list = shuffleTopPool(list);

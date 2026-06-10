@@ -275,3 +275,41 @@ test('user-specific routes can be marked no-store', () => {
   assert.equal(res.headers['CDN-Cache-Control'], 'no-store');
   assert.equal(res.headers['Cloudflare-CDN-Cache-Control'], 'no-store');
 });
+
+test('selectServersForMode filters by remotePort 443 when firewallBypass is true', () => {
+  const servers = [
+    { ipAddress: '1.1.1.1', remotePort: 443, reliability: 80, country: 'Japan', countryCode: 'JP' },
+    { ipAddress: '2.2.2.2', remotePort: 1194, reliability: 90, country: 'Japan', countryCode: 'JP' },
+  ];
+
+  const selected = selectServersForMode(servers, {
+    mode: 'best',
+    firewallBypass: 'true',
+    spread: 'false',
+  });
+
+  assert.equal(selected.data.length, 1);
+  assert.equal(selected.data[0].ipAddress, '1.1.1.1');
+});
+
+test('selectServersForMode filters out DHCP failures when dpiEvasion is true', () => {
+  const servers = [
+    { ipAddress: '1.1.1.1', remotePort: 443, reliability: 80, country: 'Japan', countryCode: 'JP' },
+    { ipAddress: '2.2.2.2', remotePort: 443, reliability: 90, country: 'Japan', countryCode: 'JP' },
+  ];
+
+  recordServerFailure({
+    ipAddress: '1.1.1.1',
+    reason: 'DHCP negotiation failed',
+    country: 'Japan',
+  });
+
+  const selected = selectServersForMode(servers, {
+    mode: 'best',
+    dpiEvasion: 'true',
+    spread: 'false',
+  });
+
+  assert.equal(selected.data.length, 1);
+  assert.equal(selected.data[0].ipAddress, '2.2.2.2');
+});
